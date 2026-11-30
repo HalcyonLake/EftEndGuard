@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading.Tasks;
 using EftEndGuard.Models;
 
@@ -16,6 +16,12 @@ public interface IProxyEngineService : IDisposable
     /// <summary>当前生效的配置快照。</summary>
     AppConfig Config { get; }
 
+    /// <summary>当前实时链路过流健康状态。</summary>
+    LinkHealthState LinkHealth { get; }
+
+    /// <summary>当前生效的接入与出站路由摘要（用于界面展示）。</summary>
+    string RouteSummary { get; }
+
     /// <summary>每捕获到一条关键接口流量时触发（心跳 / Bot / 结算）。</summary>
     event EventHandler<TrafficLogEntry>? TrafficObserved;
 
@@ -25,10 +31,16 @@ public interface IProxyEngineService : IDisposable
     /// <summary>引擎日志（调试用）。</summary>
     event EventHandler<string>? EngineLog;
 
-    /// <summary>启动代理（含根证书准备、系统代理接管、显式端点注册）。</summary>
+    /// <summary>实时链路健康状态或路由摘要变化时触发。</summary>
+    event EventHandler<LinkHealthState>? LinkHealthChanged;
+
+    /// <summary>检测到游戏流量绕过代理时触发告警消息。</summary>
+    event EventHandler<string>? BypassAlert;
+
+    /// <summary>启动代理（含根证书准备、接入挂载、上游代理串联与主动探针）。</summary>
     Task StartAsync(AppConfig config);
 
-    /// <summary>停止代理并归还系统代理设置。</summary>
+    /// <summary>停止代理并归还系统代理与 Hosts 设置。</summary>
     Task StopAsync();
 
     /// <summary>应用新配置；若引擎正在运行则自动重启使其生效。</summary>
@@ -43,4 +55,3 @@ public interface IProxyEngineService : IDisposable
     /// <summary>从系统受信任根证书存储中卸载本工具根证书（用户级 + 机器级），返回卸载后是否仍处于受信任状态。</summary>
     Task<bool> UninstallCertificateAsync();
 }
-

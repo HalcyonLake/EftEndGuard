@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using EftEndGuard.Interfaces;
@@ -13,15 +14,7 @@ using Titanium.Web.Proxy.Models;
 namespace EftEndGuard.Services;
 
 /// <summary>
-/// 基于 Titanium.Web.Proxy 的代理引擎核心实现。
-///
-/// 关键机制：
-/// 1) 仅对目标网关 Host 开启 SSL 解密（BeforeTunnelConnectRequest 中设置 DecryptSsl），其余流量透传。
-/// 2) BeforeRequest 中若命中结算 Path，则通过 TaskCompletionSource 将该 HTTP 会话异步挂起，
-///    等待用户在置顶弹窗中决策：
-///      - 允许：释放 TCS，请求继续发往服务器。
-///      - 拒绝：TerminateSession() 立即断开该会话，并触发强杀。
-/// 3) 系统代理接管交由 Titanium 内置的 SetAsSystemProxy 完成，同时 SystemProxyGuard 负责崩溃兜底还原。
+/// 全模式自适应代理引擎核心实现（显式系统代理 + Hosts 回环透明代理 + 上游代理自动串联 + DoH 安全回源 + 主动探针）。
 /// </summary>
 public sealed class ProxyEngineService : IProxyEngineService
 {
@@ -33,47 +26,72 @@ public sealed class ProxyEngineService : IProxyEngineService
     private readonly IUserConfirmService _confirmService;
     private readonly IProcessManagerService _processManager;
     private readonly SystemProxyGuard _proxyGuard;
+    private readonly HostsRedirectGuard _hostsGuard;
+    private readonly ActiveLinkProbeService _linkProbe;
+    private readonly SecureDnsResolver _dnsResolver;
+    private readonly LocalUpstreamBridge _localBridge;
     private readonly AppLogger _logger;
     private readonly FirewallManager _firewall;
 
     private ProxyServer? _proxyServer;
-    private ExplicitProxyEndPoint? _endPoint;
+    private ExplicitProxyEndPoint? _ipv4EndPoint;
+    private ExplicitProxyEndPoint? _ipv6EndPoint;
+    private TransparentProxyEndPoint? _transparentEndPoint;
     private Titanium.Web.Proxy.Network.CertificateManager? _certificateManager;
+
+    private volatile ExternalProxy? _activeExternalUpstream;
+    private string _activeUpstreamDesc = "直连";
+    private bool _transparentActive;
+
     private AppConfig _config = new();
     private readonly object _lifecycleGate = new();
     private readonly SemaphoreSlim _interceptGate = new(1, 1);
 
-    // 熔断标志：用户选择“拒绝（卡包）”后立即置位，封死该局后续一切并发/重试结算包。
-    // 延迟 2 秒待端口与进程彻底清理后复位，供下一局使用。volatile 保证跨线程可见性。
     private volatile bool _isAbandoning;
-
-    // 熔断冷却窗口（毫秒）：杀进程 + 销毁 socket 后留出清理时间，防止重连补发。
     private const int AbandonCooldownMs = 2000;
-
-    // 用于代理停止时取消所有挂起中的等待
     private CancellationTokenSource _engineCts = new();
 
     public ProxyEngineService(
         IUserConfirmService confirmService,
         IProcessManagerService processManager,
         SystemProxyGuard proxyGuard,
+        HostsRedirectGuard hostsGuard,
+        ActiveLinkProbeService linkProbe,
+        SecureDnsResolver dnsResolver,
         AppLogger logger,
         FirewallManager firewall)
     {
         _confirmService = confirmService;
         _processManager = processManager;
         _proxyGuard = proxyGuard;
+        _hostsGuard = hostsGuard;
+        _linkProbe = linkProbe;
+        _dnsResolver = dnsResolver;
         _logger = logger;
         _firewall = firewall;
+
+        _localBridge = new LocalUpstreamBridge(_dnsResolver, () => _isAbandoning);
+
+        _proxyGuard.UpstreamProxyChanged += OnDynamicUpstreamProxyChanged;
+        _linkProbe.StateChanged += (_, state) => LinkHealthChanged?.Invoke(this, state);
+        _linkProbe.BypassWarningTriggered += (_, msg) =>
+        {
+            Log("[绕过告警] " + msg.Replace("\n", " "));
+            BypassAlert?.Invoke(this, msg);
+        };
     }
 
     public bool IsRunning { get; private set; }
     public bool IsCertificateTrusted { get; private set; }
     public AppConfig Config => _config;
+    public LinkHealthState LinkHealth => _linkProbe.CurrentState;
+    public string RouteSummary { get; private set; } = "未启动";
 
     public event EventHandler<TrafficLogEntry>? TrafficObserved;
     public event EventHandler<string>? StatusMessage;
     public event EventHandler<string>? EngineLog;
+    public event EventHandler<LinkHealthState>? LinkHealthChanged;
+    public event EventHandler<string>? BypassAlert;
 
     // ============================================================
     // 生命周期
@@ -91,27 +109,33 @@ public sealed class ProxyEngineService : IProxyEngineService
         if (err is not null)
             throw new InvalidOperationException("配置非法：" + err);
 
-        // 快照系统代理，供任何退出路径还原
-        _proxyGuard.CaptureSnapshot();
+        bool useSystemProxy = _config.IngressMode is IngressMode.SystemProxy or IngressMode.DualHybrid;
+        bool wantHostsTransparent = _config.IngressMode is IngressMode.HostsTransparent or IngressMode.DualHybrid;
+
+        // 1. 快照当前系统代理并识别原有可用上游代理（如 Clash 7890）
+        _proxyGuard.CaptureSnapshot(_config.ListenPort, Log);
         _engineCts = new CancellationTokenSource();
+
+        // 2. 计算当前生效的外部上游代理（优先手动配置，其次自动识别的系统上游代理）
+        RefreshActiveExternalUpstream();
 
         var server = new ProxyServer
         {
-            // 关闭不必要的特性以降低 CPU 占用
             ForwardToUpstreamGateway = false,
             EnableConnectionPool = true,
             Enable100ContinueBehaviour = true,
             ConnectionTimeOutSeconds = 60,
+            NoDelay = true,
+            GetCustomUpStreamProxyFunc = ResolveSessionUpstreamProxyAsync
         };
 
         server.ExceptionFunc = ex => Log("引擎异常: " + ex.Message);
         _certificateManager = server.CertificateManager;
         EnsureCertificatePfxPath(_certificateManager);
 
-        // ---- 根证书准备（用于 HTTPS 解密）----
+        // 3. 根证书准备
         try
         {
-            // 以当前管理员身份信任根证书到机器级，确保游戏进程信任我们的中间人证书
             server.CertificateManager.EnsureRootCertificate(true, true, true);
             IsCertificateTrusted = server.CertificateManager.IsRootCertificateMachineTrusted();
         }
@@ -122,46 +146,110 @@ public sealed class ProxyEngineService : IProxyEngineService
             Log("EnsureRootCertificate 失败: " + ex);
         }
 
-        var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, _config.ListenPort, decryptSsl: true);
-
-        // ---- 隧道阶段：仅对目标网关开启解密，其余全部透传 ----
-        endPoint.BeforeTunnelConnectRequest += OnBeforeTunnelConnectRequest;
-
-        // ---- 应用层请求：命中结算接口则挂起确认 ----
-        server.BeforeRequest += OnBeforeRequest;
-
-        server.AddEndPoint(endPoint);
-        _proxyServer = server;
-        _endPoint = endPoint;
-
-                try
+        // 4. 注册显式代理端点（IPv4 + IPv6 双栈监听）
+        if (useSystemProxy)
         {
-            // 注意：不再依赖 Titanium 的 changeSystemProxySettings（在部分机器上会静默失败，
-            // 导致系统代理未被设成 127.0.0.1:port、游戏流量根本不进代理）。
-            // 这里先启动代理，再由 SystemProxyGuard 用 WinINet 显式设置系统代理并读回校验。
-            server.Start(changeSystemProxySettings: false);
+            _ipv4EndPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, _config.ListenPort, decryptSsl: true);
+            _ipv4EndPoint.BeforeTunnelConnectRequest += OnBeforeTunnelConnectRequest;
+            server.AddEndPoint(_ipv4EndPoint);
 
-            var proxySet = _proxyGuard.SetProxy("127.0.0.1", _config.ListenPort);
-            if (!proxySet)
+            if (Socket.OSSupportsIPv6)
             {
-                Log("警告：系统代理设置后读回校验未通过，游戏流量可能不会经过本工具。");
-                RaiseStatus("系统代理设置未生效（请以管理员运行，或检查是否有安全软件锁定代理设置）");
+                try
+                {
+                    _ipv6EndPoint = new ExplicitProxyEndPoint(IPAddress.IPv6Loopback, _config.ListenPort, decryptSsl: true);
+                    _ipv6EndPoint.BeforeTunnelConnectRequest += OnBeforeTunnelConnectRequest;
+                    server.AddEndPoint(_ipv6EndPoint);
+                }
+                catch (Exception ex)
+                {
+                    _ipv6EndPoint = null;
+                    Log("IPv6 回环监听跳过: " + ex.Message);
+                }
+            }
+        }
+
+        // 5. 注册透明回环端点（127.0.55.1:443，专克进程模式绕过与免重启接管）
+        _transparentActive = false;
+        var loopIpStr = string.IsNullOrWhiteSpace(_config.TransparentLoopbackIp) ? "127.0.55.1" : _config.TransparentLoopbackIp.Trim();
+        var loopIp = IPAddress.Parse(loopIpStr);
+
+        if (wantHostsTransparent)
+        {
+            if (IsLocalEndpointAvailable(loopIp, 443))
+            {
+                _transparentEndPoint = new TransparentProxyEndPoint(loopIp, 443, decryptSsl: true);
+                _transparentEndPoint.BeforeSslAuthenticate += OnBeforeSslAuthenticate;
+                server.AddEndPoint(_transparentEndPoint);
+                _transparentActive = true;
+            }
+            else if (_config.IngressMode == IngressMode.HostsTransparent)
+            {
+                SafeDisposeServer();
+                throw new InvalidOperationException(
+                    $"无法绑定透明回环端点 {loopIp}:443（本机 443 端口被 IIS/VMware 等全局服务占用）。请改用「自适应系统代理」或「双擎混合」模式。");
             }
             else
             {
-                _proxyGuard.MarkInstalled();
+                Log($"提示：{loopIp}:443 已被系统其他全局服务占用，双擎模式已自动降级为自适应系统代理。");
+            }
+        }
+
+        server.BeforeRequest += OnBeforeRequest;
+        _proxyServer = server;
+        SyncServerExternalUpstream();
+
+        try
+        {
+            // 6. 启动内置安全回源微桥接（用于 DoH 防污染优选回源 + Hosts 防自环 + 瞬间 RST）
+            _localBridge.Start(_config.DohServerUrl, hostsRedirectActive: _transparentActive);
+
+            // 7. 启动 Titanium 监听
+            server.Start(changeSystemProxySettings: false);
+
+            // 8. 挂载 Hosts 映射（若启用透明回环：同步覆盖 BSG 鉴权同会话域名组，防止加速器下出口 IP 分裂报“授权错误”）
+            if (_transparentActive)
+            {
+                var domains = _config.GetHostsUnifiedSessionDomains();
+                var hostsOk = _hostsGuard.ApplyRedirect(loopIpStr, domains);
+                int launcherReset = TcpConnectionTools.ResetHttpsKeepAliveForProcess("BsgLauncher");
+                Log($"Hosts 透明回环挂载 ({loopIpStr}:443, 统一会话域名 {domains.Count} 个, 重置启动器旧连接 {launcherReset} 条) -> {(hostsOk ? "成功" : "失败")}");
+                if (!hostsOk && _config.IngressMode == IngressMode.HostsTransparent)
+                    throw new InvalidOperationException("写入系统 hosts 文件失败（可能被杀毒软件锁定），请改用「自适应系统代理」模式。");
+            }
+
+            // 9. 挂载系统代理并启动运行期自愈守护（若启用系统代理）
+            if (useSystemProxy)
+            {
+                var proxySet = _proxyGuard.SetProxy("127.0.0.1", _config.ListenPort);
+                if (!proxySet)
+                {
+                    Log("警告：系统代理设置后读回校验未通过，可能被安全软件锁定。");
+                    if (!_transparentActive)
+                        RaiseStatus("系统代理设置未生效（建议切换为「双擎混合」或检查安全软件代理锁定）");
+                }
+                else
+                {
+                    _proxyGuard.MarkInstalled();
+                    _proxyGuard.StartWatching(_config.ListenPort, _config.AutoChainUpstreamProxy, Log);
+                }
             }
 
             IsRunning = true;
-            RaiseStatus($"代理已启动，监听 127.0.0.1:{_config.ListenPort}（仅解密 {_config.TargetHost}）");
-            Log($"Started. DecryptHost={_config.TargetHost}, Intercept={_config.InterceptPath}, SystemProxySet={proxySet}");
+            UpdateRouteSummary();
+            _linkProbe.Start(_config);
+
+            RaiseStatus($"代理已启动 · {RouteSummary}");
+            Log($"Started. Mode={_config.IngressMode}, Route='{RouteSummary}', DecryptHost='{_config.TargetHost}'");
         }
         catch (Exception ex)
         {
             IsRunning = false;
-            // 启动失败必须立即还原系统代理，防止半接管导致断网
-            SafeRestoreProxy();
+            _linkProbe.Stop();
+            _localBridge.Stop();
+            SafeCleanupGuards();
             SafeDisposeServer();
+            UpdateRouteSummary();
             throw new InvalidOperationException($"代理启动失败：{ex.Message}", ex);
         }
 
@@ -176,8 +264,8 @@ public sealed class ProxyEngineService : IProxyEngineService
                 return;
         }
 
-        // 先取消所有挂起中的等待，避免会话被永久悬挂
         try { _engineCts.Cancel(); } catch { }
+        _linkProbe.Stop();
 
         try
         {
@@ -190,10 +278,12 @@ public sealed class ProxyEngineService : IProxyEngineService
         finally
         {
             IsRunning = false;
+            _transparentActive = false;
+            _localBridge.Stop();
             SafeDisposeServer();
-            // 关键：归还系统代理
-            SafeRestoreProxy();
-            RaiseStatus("代理已停止，系统代理已还原");
+            SafeCleanupGuards();
+            UpdateRouteSummary();
+            RaiseStatus("代理已停止，系统代理与路由已还原");
         }
 
         await Task.CompletedTask;
@@ -215,34 +305,179 @@ public sealed class ProxyEngineService : IProxyEngineService
             await StartAsync(_config);
     }
 
-        // ============================================================
-    // 隧道阶段：仅解密目标域名
+    // ============================================================
+    // 动态上游路由决策
+    // ============================================================
+    private void RefreshActiveExternalUpstream()
+    {
+        // 1. 优先手动配置的上游代理
+        if (!string.IsNullOrWhiteSpace(_config.CustomUpstreamProxy)
+            && UpstreamProxyParser.TryParse(_config.CustomUpstreamProxy, _config.ListenPort, out var manualSpec)
+            && manualSpec is not null)
+        {
+            _activeExternalUpstream = manualSpec.ToExternalProxy();
+            _activeUpstreamDesc = $"手动上游({manualSpec.DisplayText})";
+            return;
+        }
+
+        // 2. 其次自动串联系统原有存活代理
+        if (_config.AutoChainUpstreamProxy && _proxyGuard.DetectedUpstreamProxy is { } autoSpec)
+        {
+            _activeExternalUpstream = autoSpec.ToExternalProxy();
+            _activeUpstreamDesc = $"自动串联({autoSpec.DisplayText})";
+            return;
+        }
+
+        _activeExternalUpstream = null;
+        _activeUpstreamDesc = _config.EnableSecureDns || _transparentActive ? "DoH安全回源" : "系统直连";
+    }
+
+    private void SyncServerExternalUpstream()
+    {
+        if (_proxyServer is null) return;
+        _proxyServer.UpStreamHttpProxy = _activeExternalUpstream;
+        _proxyServer.UpStreamHttpsProxy = _activeExternalUpstream;
+    }
+
+    private void OnDynamicUpstreamProxyChanged(object? sender, UpstreamProxySpec? newSpec)
+    {
+        if (!IsRunning) return;
+        RefreshActiveExternalUpstream();
+        SyncServerExternalUpstream();
+        UpdateRouteSummary();
+        RaiseStatus($"链路已自动热更新 · {RouteSummary}");
+    }
+
+    private Task<IExternalProxy?> ResolveSessionUpstreamProxyAsync(SessionEventArgsBase e)
+    {
+        // 优先走外部上游代理（Clash / v2rayN / 加速器本地 SOCKS5/HTTP 端口）
+        var ext = _activeExternalUpstream;
+        if (ext is not null)
+            return Task.FromResult<IExternalProxy?>(ext);
+
+        // 注意：进程内安全微桥接仅承载 HTTPS (CONNECT / TLS)，纯明文 HTTP 请求直接走系统出站避免协议不匹配
+        bool isHttpsFlow = e.IsHttps || e is TunnelConnectSessionEventArgs || e.IsTransparent;
+        if (isHttpsFlow && _localBridge.AsExternalProxy is { } bridge)
+        {
+            if (_transparentActive || e.IsTransparent)
+                return Task.FromResult<IExternalProxy?>(bridge);
+
+            if (_config.EnableSecureDns)
+            {
+                var host = ExtractCandidateHost(e);
+                if (_config.MatchesTargetHost(host))
+                    return Task.FromResult<IExternalProxy?>(bridge);
+            }
+        }
+
+        return Task.FromResult<IExternalProxy?>(null);
+    }
+
+    private void UpdateRouteSummary()
+    {
+        if (!IsRunning)
+        {
+            RouteSummary = "未启动";
+            LinkHealthChanged?.Invoke(this, LinkHealth);
+            return;
+        }
+
+        string ingress = _config.IngressMode switch
+        {
+            IngressMode.HostsTransparent => $"Hosts透明({_config.TransparentLoopbackIp}:443)",
+            IngressMode.DualHybrid => _transparentActive
+                ? $"双擎({_config.ListenPort}+透明443)"
+                : $"系统代理({_config.ListenPort})",
+            _ => $"系统代理({_config.ListenPort})"
+        };
+
+        string outbound = _activeExternalUpstream is not null
+            ? _activeUpstreamDesc
+            : (_config.EnableSecureDns || _transparentActive ? "DoH安全回源" : "系统直连");
+
+        RouteSummary = $"{ingress} ➔ {outbound}";
+        LinkHealthChanged?.Invoke(this, LinkHealth);
+    }
+
+    // ============================================================
+    // 隧道与透明 TLS 握手阶段：Host + SNI 双重识别
     // ============================================================
     private Task OnBeforeTunnelConnectRequest(object sender, TunnelConnectSessionEventArgs e)
     {
-        // 从 CONNECT 请求本身取 host：优先 RequestUri.Host，其次 Host 头（形如 "host:443"）。
         var req = e.HttpClient.Request;
-        string host = !string.IsNullOrEmpty(req?.RequestUri?.Host)
+        string uriHost = !string.IsNullOrEmpty(req?.RequestUri?.Host)
             ? req.RequestUri.Host
-            : StripPort(req?.Host);
+            : AppConfig.StripHostPort(req?.Host);
 
-        bool isTarget = _config.MatchesTargetHost(host);
+        string sniHost = ExtractSniFromTunnel(e);
+        string effectiveHost = _config.MatchesTargetHost(uriHost)
+            ? uriHost
+            : (!string.IsNullOrEmpty(sniHost) ? sniHost : uriHost);
 
-        // 只有目标网关解密；其余【一律原样隧道透传】，绝不 MITM 任何第三方 HTTPS
-        // （否则 Steam / 浏览器等强校验证书的服务会因自签证书而连接失败）。
+        // 过滤启动器内置 Chromium 的虚拟本地域名（如 eftlauncher.local），避免无效连接报错刷屏
+        if (effectiveHost.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+        {
+            e.DecryptSsl = false;
+            e.DenyConnect = true;
+            return Task.CompletedTask;
+        }
+
+        bool isTarget = _config.MatchesTargetHost(effectiveHost);
         e.DecryptSsl = isTarget;
 
-        if (!isTarget)
+        if (isTarget)
         {
-            // 透传的非目标隧道——记录便于确认“确实没被解密”。
-            Log($"[隧道透传] {host} (DecryptSsl=false)");
+            if (!string.IsNullOrEmpty(effectiveHost))
+                e.ClientUserData = effectiveHost;
+
+            _linkProbe.NotifyTargetTrafficObserved();
+            if (_transparentActive)
+                _hostsGuard.TryAddObservedDomain(effectiveHost);
+
+            Log($"[隧道解密] {effectiveHost} (URI={uriHost}, SNI={sniHost})");
         }
         else
         {
-            Log($"[隧道解密] {host} (DecryptSsl=true)");
+            Log($"[隧道透传] {effectiveHost} (DecryptSsl=false)");
         }
 
         return Task.CompletedTask;
+    }
+
+    private async Task OnBeforeSslAuthenticate(object sender, BeforeSslAuthenticateEventArgs e)
+    {
+        string sni = e.SniHostName ?? string.Empty;
+        bool isTarget = _config.MatchesTargetHost(sni);
+        e.DecryptSsl = isTarget;
+
+        if (isTarget)
+        {
+            e.ClientUserData = sni;
+            _linkProbe.NotifyTargetTrafficObserved();
+            _hostsGuard.TryAddObservedDomain(sni);
+            Log($"[透明TLS解密] {sni} (DecryptSsl=true)");
+            return;
+        }
+
+        // 非目标但同属 BSG 会话组的鉴权域名（如 launcher / gw-pvp / profile.tarkov）：
+        // 保持 DecryptSsl = false（零解密原样透传原始 TLS 握手），同时若无外部上游代理，
+        // 必须通过 DoH 将 ForwardHttpsHostName 解析为真实公网 IP，防止 Titanium 读取本机 hosts 自环回 127.0.55.1！
+        if (_activeExternalUpstream is null && !string.IsNullOrWhiteSpace(sni))
+        {
+            int port = e.ForwardHttpsPort > 0 ? e.ForwardHttpsPort : 443;
+            var ips = await _dnsResolver.ResolvePublicIpsAsync(
+                sni, _config.DohServerUrl, targetPort: port, allowSystemFakeIp: false, cancellationToken: _engineCts.Token)
+                .ConfigureAwait(false);
+
+            if (ips.Length > 0)
+            {
+                e.ForwardHttpsHostName = ips[0].ToString();
+                Log($"[透明TLS同源透传] {sni} -> {e.ForwardHttpsHostName}:{port} (DecryptSsl=false)");
+                return;
+            }
+        }
+
+        Log($"[透明TLS透传] {sni} (DecryptSsl=false)");
     }
 
     // ============================================================
@@ -252,26 +487,22 @@ public sealed class ProxyEngineService : IProxyEngineService
     {
         try
         {
-                        var request = e.HttpClient.Request;
+            var request = e.HttpClient.Request;
             var uri = request.RequestUri;
-            var host = StripPort(uri?.Host ?? request.Host);
+            var rawHost = AppConfig.StripHostPort(uri?.Host ?? request.Host);
+            var sniSaved = e.ClientUserData as string;
+            var host = _config.MatchesTargetHost(rawHost) || string.IsNullOrEmpty(sniSaved) ? rawHost : sniSaved;
+
             var path = uri?.AbsolutePath ?? ExtractPath(request.Url);
             var method = request.Method ?? string.Empty;
 
-                        // ---- 0. 诊断日志：确认代理是否真的收到了流量（对所有方法含 CONNECT 都记录）----
-            // 这行始终写入引擎日志；若这里一行都没有，说明流量根本没进入本工具（系统代理未生效/被加速器绕过）。
             Log($"[流量] {method} {host}{(uri?.PathAndQuery ?? string.Empty)}");
 
-            // ---- 0. 方法守卫：CONNECT 是 HTTPS 隧道握手，不是业务请求；绝不能误判为结算 ----
-            // （正常情况下 BeforeRequest 不会收到 CONNECT，这里做防御性排除，杜绝任何边界误判）
             if (method.Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
                 return;
 
-            // 只处理目标 Host（解密后的请求）
             if (!_config.MatchesTargetHost(host))
             {
-                // 诊断模式：把非目标流量也记录到监控列表，便于确认“流量到底有没有进来、都去了哪些 Host”。
-                // 标记为“其他/透传”，绝不参与结算判定。
                 if (_config.LogAllTraffic)
                 {
                     Publish(new TrafficLogEntry
@@ -286,9 +517,15 @@ public sealed class ProxyEngineService : IProxyEngineService
                 return;
             }
 
-            // ---- 1. 熔断状态：已进入“放弃回档”，拦截所有后续并发或重试请求，直接掐断 ----
+            // 收到目标网关真实业务请求 -> 立即标记主动探针为“已验证过流”
+            _linkProbe.NotifyTargetTrafficObserved();
+            if (_transparentActive)
+                _hostsGuard.TryAddObservedDomain(host);
+
+            // 1. 熔断状态：拦截所有后续并发或重试请求，立即掐断
             if (_isAbandoning)
             {
+                _localBridge.AbortAllActiveConnections();
                 try { e.TerminateSession(); }
                 catch (Exception ex) { Log("熔断掐断异常: " + ex.Message); }
 
@@ -304,12 +541,9 @@ public sealed class ProxyEngineService : IProxyEngineService
                 return;
             }
 
-                        // ---- 2. 命中结算判定：必须是真实业务方法 + 路径匹配 ----
-            // 仅 POST/GET/PUT/PATCH/DELETE 等实际请求参与匹配；排除 CONNECT/HEAD/OPTIONS/TRACE 等隧道或预检方法，
-            // 防止把 HTTPS 隧道(CONNECT) 或预检请求误判成结算业务请求。
+            // 2. 命中结算判定
             if (!IsBusinessMethod(method) || !IsInterceptPath(uri, path))
             {
-                // 心跳 / Bot / 其他 / 隧道元数据：只记录，直接透传
                 Publish(new TrafficLogEntry
                 {
                     Method = method,
@@ -325,7 +559,6 @@ public sealed class ProxyEngineService : IProxyEngineService
         }
         catch (OperationCanceledException)
         {
-            // 引擎停止时取消：静默（会话会因代理关闭而终止）
         }
         catch (Exception ex)
         {
@@ -335,28 +568,18 @@ public sealed class ProxyEngineService : IProxyEngineService
 
     private async Task HandleInterceptAsync(SessionEventArgs e, string method, string host, string path)
     {
-        // 同一时刻只允许一个弹窗确认，避免并发结算包弹出多个对话框
         await _interceptGate.WaitAsync();
         try
         {
-            // 拿锁后再检查一次熔断：可能在排队等待期间已被置位
             if (_isAbandoning)
             {
                 try { e.TerminateSession(); } catch { }
                 return;
             }
 
-                        var startedAt = Environment.TickCount64;
-
-            // ---- 只读 request-line + 请求头，绝不触碰 Body ----
-            // 命中判定只依赖 Host + Path + Method，弹窗展示也只用 request-line 与少量头部，
-            // 因此此处坚决不调用 GetRequestBodyAsString / SetRequestBody*：
-            //   1) 不把请求体读进内存（省去大包/流式上传的缓冲开销）；
-            //   2) 不对请求体做任何消费或改写，放行时原始字节流原样转发，最大化对包体透明。
-            // 读取头部同样只读不写：不增删、不排序、不规范化。
+            var startedAt = Environment.TickCount64;
             var request = e.HttpClient.Request;
-            string query = request.RequestUri?.Query ?? string.Empty; // 以 ? 开头，可为空
-
+            string query = request.RequestUri?.Query ?? string.Empty;
             var headersSummary = BuildHeadersSummary(request);
 
             Publish(new TrafficLogEntry
@@ -369,13 +592,11 @@ public sealed class ProxyEngineService : IProxyEngineService
                 IsCritical = true,
             });
 
-            // 请求在此处被“卡住”（不返回、不失败），直到用户决策或倒计时超时；全程不触达 Body。
             var confirmRequest = new ConfirmRequest(method, host, path, query, headersSummary);
             var decision = await _confirmService.RequestDecisionAsync(confirmRequest, _config, _engineCts.Token);
 
             if (decision == InterceptDecision.AllowUpload)
             {
-                // 允许：释放卡包，请求继续发往服务器完成结算
                 var elapsed = Environment.TickCount64 - startedAt;
                 Publish(new TrafficLogEntry
                 {
@@ -387,12 +608,9 @@ public sealed class ProxyEngineService : IProxyEngineService
                     IsCritical = true,
                     ElapsedMs = elapsed,
                 });
-                                // 不 TerminateSession、不改写 body/header：请求按原始字节原样发往服务器（等同 Fiddler 放行）。
-                // 注：代理侧全程未读取/未缓冲 Body，放行即原始字节流原样转发。
                 return;
             }
 
-            // 拒绝：卡包 -> 强杀 -> 销毁卡住请求 -> 熔断冷却
             await AbandonAndKillAsync(e, method, host, path, startedAt);
         }
         finally
@@ -402,13 +620,19 @@ public sealed class ProxyEngineService : IProxyEngineService
     }
 
     /// <summary>
-    /// 拒绝回档：卡住包 -> 置熔断 -> (可选)防火墙阻断出站 -> 强杀进程 -> 销毁代理会话；冷却后复位熔断并删除临时防火墙规则。
+    /// 拒绝回档（毫秒级五重保险）：
+    /// ① 置熔断锁 -> ② 立即销毁代理会话并 RST 清空出站桥接 -> ③ COM 防火墙按完整路径阻断 + 内核 DELETE_TCB 断连 -> ④ 快杀进程树 -> ⑤ 冷却复位。
     /// </summary>
     private async Task AbandonAndKillAsync(
         SessionEventArgs e, string method, string host, string path, long startedAt)
     {
-        _isAbandoning = true; // ① 开启熔断，封死一切重试包
+        _isAbandoning = true;
         _logger.Warn("拒绝回档触发：置位熔断 _isAbandoning=true");
+
+        // 第一时间在应用层掐死当前挂起会话与桥接出站 Socket（0.1ms 级，杜绝任何字节发出）
+        int bridgeAborted = _localBridge.AbortAllActiveConnections();
+        try { e.TerminateSession(); }
+        catch (Exception ex) { Log("TerminateSession 异常: " + ex.Message); }
 
         var elapsed = Environment.TickCount64 - startedAt;
         Publish(new TrafficLogEntry
@@ -417,37 +641,47 @@ public sealed class ProxyEngineService : IProxyEngineService
             Host = host,
             Path = path,
             Category = CategoryMatchEnd,
-            Status = "已拒绝上传：强杀进程并销毁卡包…",
+            Status = "已拒绝上传：会话已销毁，正在执行断流与强杀…",
             IsCritical = true,
             ElapsedMs = elapsed,
         });
 
-        // ② 可选：先用防火墙毫秒级阻断游戏主程序出站（在强杀前，防止销毁会话瞬间漏发）
+        // 采集当前运行中的目标进程 PID 与完整绝对路径
+        var targetPids = _processManager.GetTargetProcessIds();
+        var targetPaths = _processManager.GetTargetExecutablePaths();
+
+        // 可选：COM 原生防火墙按游戏真实完整路径毫秒级封禁出站
         bool firewallApplied = false;
-        if (_config.EnableFirewallBlockOnReject)
+        if (_config.EnableFirewallBlockOnReject && targetPaths.Count > 0)
         {
-            var exe = _config.NormalizedProcessName + ".exe";
-            firewallApplied = _firewall.AddBlock(exe);
-            _logger.Warn($"防火墙临时阻断出站：{exe} -> {(firewallApplied ? "成功" : "失败/未生效")}");
+            firewallApplied = _firewall.AddBlockForPaths(targetPaths);
+            _logger.Warn($"防火墙完整路径阻断 ({string.Join("; ", targetPaths)}) -> {(firewallApplied ? "成功" : "未生效")}");
             Publish(new TrafficLogEntry
             {
                 Method = method,
                 Host = host,
                 Path = path,
                 Category = "防火墙",
-                Status = firewallApplied ? $"已临时阻断 {exe} 出站（冷却后自动解除）" : "防火墙阻断未生效（继续强杀兜底）",
+                Status = firewallApplied
+                    ? $"已按完整路径临时阻断出站（冷却后自动解除）"
+                    : "防火墙阻断未生效（继续内核断连与强杀兜底）",
                 IsCritical = true,
             });
         }
 
-                // ③ 强杀游戏进程（进程死亡后其持有的 socket 随之失效，无法再补发）
-        //    使用带观测报告的接口，把「请求 / 进程退出 / 窗口消失」三段分开记录，便于排障。
+        // 内核 TCP 表直接 DELETE_TCB（< 1ms 立即触发 RST 断开游戏进程残余连接）
+        if (targetPids.Count > 0)
+        {
+            int tcpResetCount = TcpConnectionTools.KillProcessTcpConnections(targetPids);
+            _logger.Warn($"内核 TCP 快速重置：已断开游戏进程 {tcpResetCount} 条活跃连接（桥接重置 {bridgeAborted} 条）");
+        }
+
+        // 强杀游戏进程树
         int killed = 0;
         try
         {
             var report = await _processManager.KillTargetProcessesWithReportAsync();
 
-            // 第一段：请求（枚举）——是否找到目标进程
             Publish(new TrafficLogEntry
             {
                 Method = method,
@@ -460,72 +694,24 @@ public sealed class ProxyEngineService : IProxyEngineService
                 IsCritical = true,
             });
 
-            // 第二段：进程退出——成功终止 / 仍存活
-            if (report.AllExited)
-            {
-                Publish(new TrafficLogEntry
-                {
-                    Method = method,
-                    Host = host,
-                    Path = path,
-                    Category = "进程管理",
-                    Status = $"【进程退出】全部退出：已终止 {report.TerminatedPids.Count} 个"
-                             + (report.UsedFallback ? "（二次兜底后）" : ""),
-                    IsCritical = true,
-                });
-            }
-            else
-            {
-                Publish(new TrafficLogEntry
-                {
-                    Method = method,
-                    Host = host,
-                    Path = path,
-                    Category = "进程管理",
-                    Status = $"【进程退出】仍有 {report.SurvivingPids.Count} 个存活：{string.Join(",", report.SurvivingPids)}"
-                             + (report.UsedFallback ? "（已用二次兜底仍未退）" : ""),
-                    IsCritical = true,
-                });
-            }
-
-            // 第三段：窗口消失——强杀前/后主窗口对比
             Publish(new TrafficLogEntry
             {
                 Method = method,
                 Host = host,
                 Path = path,
                 Category = "进程管理",
-                Status = report.WindowsGone
-                    ? $"【窗口消失】强杀前 {report.InitialMainWindowHandles.Count} 个主窗口，现已全部消失"
-                    : $"【窗口消失】强杀后仍有 {report.RemainingMainWindowHandles.Count} 个主窗口残留",
+                Status = report.AllExited
+                    ? $"【进程退出】全部退出：已终止 {report.TerminatedPids.Count} 个" + (report.UsedFallback ? "（二次兜底后）" : "")
+                    : $"【进程退出】仍有 {report.SurvivingPids.Count} 个存活：{string.Join(",", report.SurvivingPids)}",
                 IsCritical = true,
             });
 
             killed = report.Killed;
             _logger.Warn($"强杀目标进程报告：{report}");
-
-            Publish(new TrafficLogEntry
-            {
-                Method = method,
-                Host = host,
-                Path = path,
-                Category = "进程管理",
-                Status = killed > 0 ? $"已强杀 {killed} 个游戏进程" : "未找到运行中的游戏进程（可能已自行退出）",
-                IsCritical = true,
-            });
         }
         catch (UnauthorizedAccessException ex)
         {
             _logger.Error("强杀失败：权限不足", ex);
-            Publish(new TrafficLogEntry
-            {
-                Method = method,
-                Host = host,
-                Path = path,
-                Category = "进程管理",
-                Status = "强杀失败：权限不足（请以管理员运行）",
-                IsCritical = true,
-            });
             RaiseStatus(ex.Message);
         }
         catch (Exception ex)
@@ -534,15 +720,10 @@ public sealed class ProxyEngineService : IProxyEngineService
             RaiseStatus("强杀异常：" + ex.Message);
         }
 
-        // ④ 销毁内存中卡住的代理会话
-        try { e.TerminateSession(); }
-        catch (Exception ex) { Log("TerminateSession 异常: " + ex.Message); }
-
         RaiseStatus(killed > 0
             ? $"结算已回滚：强杀 {killed} 个进程（熔断 {AbandonCooldownMs} ms）"
             : $"结算已回滚：会话已销毁（熔断 {AbandonCooldownMs} ms）");
 
-        // ⑤ 冷却结束后：复位熔断 + 删除临时防火墙规则（确保万无一失）
         var removeFirewall = firewallApplied;
         _ = Task.Delay(AbandonCooldownMs).ContinueWith(_ =>
         {
@@ -559,21 +740,53 @@ public sealed class ProxyEngineService : IProxyEngineService
             Log("熔断已复位，可处理下一局结算。");
         }, TaskScheduler.Default);
     }
+
     // ============================================================
     // 辅助
     // ============================================================
+    private static string ExtractSniFromTunnel(TunnelConnectSessionEventArgs e)
+    {
+        try
+        {
+            var exts = e.HttpClient?.ConnectRequest?.ClientHelloInfo?.Extensions;
+            if (exts is not null && exts.TryGetValue("server_name", out var sniExt) && !string.IsNullOrWhiteSpace(sniExt.Data))
+                return sniExt.Data.Trim();
+        }
+        catch { }
+        return string.Empty;
+    }
+
+    private static string ExtractCandidateHost(SessionEventArgsBase e)
+    {
+        if (e.ClientUserData is string saved && !string.IsNullOrEmpty(saved))
+            return saved;
+
+        var req = e.HttpClient?.Request;
+        if (!string.IsNullOrEmpty(req?.RequestUri?.Host))
+            return req.RequestUri.Host;
+
+        return AppConfig.StripHostPort(req?.Host);
+    }
+
+    private static bool IsLocalEndpointAvailable(IPAddress ip, int port)
+    {
+        try
+        {
+            var listener = new TcpListener(ip, port);
+            listener.Start();
+            listener.Stop();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private bool IsInterceptPath(Uri? uri, string? fallbackPath = null)
     {
         var target = uri?.AbsolutePath ?? fallbackPath;
         return _config.MatchesInterceptPath(target);
-    }
-
-    private static string StripPort(string? rawHost)
-    {
-        if (string.IsNullOrWhiteSpace(rawHost)) return string.Empty;
-        var h = rawHost.Trim();
-        int colon = h.LastIndexOf(':');
-        return colon > 0 && (h.IndexOf(':') == colon || h[colon - 1] == ']') ? h[..colon] : h;
     }
 
     private static string ExtractPath(string? rawUrl)
@@ -586,7 +799,6 @@ public sealed class ProxyEngineService : IProxyEngineService
         return q >= 0 ? trimmed[..q] : trimmed;
     }
 
-    /// <summary>是否为可参与业务拦截判定的 HTTP 方法（排除 CONNECT/HEAD/OPTIONS/TRACE 等隧道或预检方法）。</summary>
     private static bool IsBusinessMethod(string method)
     {
         return method.Equals("POST", StringComparison.OrdinalIgnoreCase)
@@ -595,21 +807,15 @@ public sealed class ProxyEngineService : IProxyEngineService
             || method.Equals("PATCH", StringComparison.OrdinalIgnoreCase)
             || method.Equals("DELETE", StringComparison.OrdinalIgnoreCase);
     }
-        /// <summary>
-    /// 生成请求头摘要用于弹窗展示。严格只读：不增删、不排序头部，仅挑选少量非敏感头取值拼装。
-    /// 敏感头（Authorization / Cookie / Set-Cookie / X-*-Token 等）一律脱敏，绝不原样落日志或展示。
-    /// </summary>
+
     private static string BuildHeadersSummary(Titanium.Web.Proxy.Http.Request request)
     {
         try
         {
             var picked = new List<string>();
-
-            // request-line：METHOD path(含 query)。纯字符串拼接，不触达 Body。
             var pathAndQuery = request.RequestUri?.PathAndQuery ?? request.Url ?? string.Empty;
             picked.Add($"{request.Method} {pathAndQuery}");
 
-                        // 仅挑选少量非敏感头用于展示（只读，不修改原始头部集合）。
             var wanted = new[] { "Host", "Content-Type", "Content-Length", "Transfer-Encoding", "User-Agent" };
             foreach (var name in wanted)
             {
@@ -623,7 +829,6 @@ public sealed class ProxyEngineService : IProxyEngineService
         }
         catch
         {
-            // 摘要失败不影响主流程
             return string.Empty;
         }
     }
@@ -645,22 +850,36 @@ public sealed class ProxyEngineService : IProxyEngineService
     }
 
     private void RaiseStatus(string msg) => StatusMessage?.Invoke(this, msg);
+
     private void Log(string msg)
     {
         try { _logger.Info(msg); } catch { }
         EngineLog?.Invoke(this, msg);
     }
 
-    private void SafeRestoreProxy()
+    private void SafeCleanupGuards()
     {
+        try { _hostsGuard.Cleanup(); }
+        catch (Exception ex) { Log("清理 Hosts 映射异常: " + ex.Message); }
+
         try { _proxyGuard.Restore(); }
         catch (Exception ex) { Log("还原系统代理异常: " + ex.Message); }
     }
 
     private void SafeDisposeServer()
     {
+        try
+        {
+            if (_ipv4EndPoint is not null) _ipv4EndPoint.BeforeTunnelConnectRequest -= OnBeforeTunnelConnectRequest;
+            if (_ipv6EndPoint is not null) _ipv6EndPoint.BeforeTunnelConnectRequest -= OnBeforeTunnelConnectRequest;
+            if (_transparentEndPoint is not null) _transparentEndPoint.BeforeSslAuthenticate -= OnBeforeSslAuthenticate;
+        }
+        catch { }
+
         try { _proxyServer?.Dispose(); } catch { }
-        _endPoint = null;
+        _ipv4EndPoint = null;
+        _ipv6EndPoint = null;
+        _transparentEndPoint = null;
         _certificateManager = null;
         _proxyServer = null;
     }
@@ -674,9 +893,6 @@ public sealed class ProxyEngineService : IProxyEngineService
             cm.PfxFilePath = System.IO.Path.Combine(AppContext.BaseDirectory, "rootCert.pfx");
     }
 
-    /// <summary>
-    /// 复用引擎当前的 CertificateManager，或在引擎未启动时创建临时 ProxyServer 并确保释放。
-    /// </summary>
     private T WithCertificateManager<T>(Func<Titanium.Web.Proxy.Network.CertificateManager, T> action)
     {
         if (_certificateManager is not null)
@@ -697,8 +913,6 @@ public sealed class ProxyEngineService : IProxyEngineService
         {
             IsCertificateTrusted = WithCertificateManager(cm =>
             {
-                // 启动时尚未 StartAsync，必须先从磁盘加载 rootCert.pfx；
-                // 且 LoadRootCertificate() 仅返回证书对象，不会自动赋值给 cm.RootCertificate。
                 cm.RootCertificate ??= cm.LoadRootCertificate();
                 if (cm.RootCertificate is null)
                     return false;
@@ -723,7 +937,6 @@ public sealed class ProxyEngineService : IProxyEngineService
             {
                 var trusted = WithCertificateManager(cm =>
                 {
-                    // EnsureRootCertificate(userTrust, machineTrust, trustAsAdmin)：以管理员身份重新安装并信任到机器级
                     cm.EnsureRootCertificate(true, true, true);
                     return cm.IsRootCertificateMachineTrusted() || cm.IsRootCertificateUserTrusted();
                 });
@@ -746,8 +959,6 @@ public sealed class ProxyEngineService : IProxyEngineService
     {
         return Task.Run(() =>
         {
-            // 卸载前必须先停代理：运行中的代理依赖根证书做中间人解密，
-            // 证书被移除会导致后续目标域名握手失败。此处若在运行则主动停止。
             if (IsRunning)
             {
                 try { StopAsync().GetAwaiter().GetResult(); }
@@ -756,12 +967,9 @@ public sealed class ProxyEngineService : IProxyEngineService
 
             bool stillTrusted = WithCertificateManager(cm =>
             {
-                // 若启动后尚未开代理直接卸载，需先加载 rootCert.pfx，否则 RootCertificate 为 null
                 cm.RootCertificate ??= cm.LoadRootCertificate();
-
                 Log("开始卸载根证书：" + (cm.RootCertificateName ?? "(?)"));
 
-                // 先尽力卸载机器级（需管理员），再卸载用户级；两者相互独立，逐一容错。
                 try
                 {
                     var ok = cm.RemoveTrustedRootCertificateAsAdmin(true);
@@ -771,13 +979,11 @@ public sealed class ProxyEngineService : IProxyEngineService
 
                 try
                 {
-                    // machineTrusted=false：仅针对用户级存储执行卸载
                     cm.RemoveTrustedRootCertificate(false);
                     Log("卸载用户级根证书 -> 已执行");
                 }
                 catch (Exception ex) { Log("卸载用户级根证书异常: " + ex.Message); }
 
-                // 回读实际残留状态
                 if (cm.RootCertificate is null)
                     return false;
 
@@ -801,20 +1007,17 @@ public sealed class ProxyEngineService : IProxyEngineService
     }
 
     public void Dispose()
-    {        try
+    {
+        try
         {
             if (IsRunning) StopAsync().GetAwaiter().GetResult();
         }
         catch { }
 
+        _proxyGuard.UpstreamProxyChanged -= OnDynamicUpstreamProxyChanged;
         try { _engineCts.Cancel(); } catch { }
+        try { _localBridge.Dispose(); } catch { }
         SafeDisposeServer();
-        SafeRestoreProxy();
+        SafeCleanupGuards();
     }
 }
-
-
-
-
-
-

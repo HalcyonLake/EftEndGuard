@@ -1,5 +1,4 @@
-﻿using System.Collections.Generic;
-using System.Linq;
+using System.Collections.Generic;
 using EftEndGuard.Models;
 
 namespace EftEndGuard.ViewModels;
@@ -13,9 +12,17 @@ public sealed class EnumOption<T> where T : struct, System.Enum
     public override string ToString() => Display;
 }
 
-/// <summary>统一提供“超时默认动作 / 触发模式”两组中文下拉选项。</summary>
+/// <summary>统一提供“接入模式 / 超时默认动作 / 触发模式”中文下拉选项。</summary>
 public static class EnumOptions
 {
+    /// <summary>本地流量接入模式（中文）。</summary>
+    public static IReadOnlyList<EnumOption<IngressMode>> IngressModes { get; } = new List<EnumOption<IngressMode>>
+    {
+        new(IngressMode.SystemProxy, "自适应系统代理（推荐·支持串联/TUN）"),
+        new(IngressMode.DualHybrid, "双擎混合（系统代理 + Hosts透明兜底）"),
+        new(IngressMode.HostsTransparent, "仅 Hosts 透明回环（不改系统代理）"),
+    };
+
     /// <summary>超时默认动作（仅含可执行的两个动作，中文）。</summary>
     public static IReadOnlyList<EnumOption<InterceptDecision>> TimeoutActions { get; } = new List<EnumOption<InterceptDecision>>
     {

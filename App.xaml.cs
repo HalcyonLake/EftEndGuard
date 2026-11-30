@@ -1,24 +1,25 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
-using EftEndGuard.Interfaces;
 using EftEndGuard.Services;
 using EftEndGuard.ViewModels;
 using EftEndGuard.Views;
 using WinForms = System.Windows.Forms;
 using Application = System.Windows.Application;
+using MessageBox = System.Windows.MessageBox;
 
 namespace EftEndGuard;
 
 public partial class App : Application
 {
-    // ---- 全局单例 ----
     private SystemProxyGuard? _proxyGuard;
+    private HostsRedirectGuard? _hostsGuard;
     private FirewallManager? _firewall;
+    private ActiveLinkProbeService? _linkProbe;
+    private SecureDnsResolver? _dnsResolver;
     private AppLogger? _logger;
     private ProxyEngineService? _engine;
     private ProcessManagerService? _processManager;
@@ -36,34 +37,24 @@ public partial class App : Application
         base.OnStartup(e);
 
         // ---------- 管理员权限闸门（最高前置）----------
-        // manifest 采用 asInvoker 以便在非管理员环境也能启动并给出友好提示；
-        // 若未提权，则弹出“需要权限”双语 MessageBox（OK），随后退出当前实例。
         if (!AdminElevationService.IsAdministrator())
         {
-            System.Windows.MessageBox.Show(
+            MessageBox.Show(
                 "请右击程序，选择 [以管理员身份运行]\n\n" +
                 "程序需要管理员权限进行以下行为：\n" +
                 "1. 生成并导入根证书\n" +
-                "2. 呼出已运行的程序窗口\n\n" +
-                "Please right-click the program and select [Run as administrator].\n" +
-                "The program requires administrator privileges to perform the following actions:\n" +
-                "1. Generate and import root certificates\n" +
-                "2. Call up running program windows",
+                "2. 接管/还原代理链路及清理防火墙规则\n\n" +
+                "Please right-click the program and select [Run as administrator].",
                 "需要权限 / Need permission",
-                System.Windows.MessageBoxButton.OK,
-                System.Windows.MessageBoxImage.Warning);
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
 
-            // 非提权实例直接退出，避免与提权实例并存造成代理/证书/系统代理状态冲突。
             Shutdown();
             return;
         }
 
-        // ---------- 单实例闸门（先于一切：不允许重复启动）----------
-        // 若已有实例在运行：请求其把主窗口从托盘恢复并前置，然后本进程直接退出。
-        // 这样既能避免代理/证书/系统代理状态被两个实例争抢，也符合“点第二次 = 打开已有页面”。
+        // ---------- 单实例闸门 ----------
         _singleInstance = new SingleInstanceGuard();
-
-        // 第二个实例点击激活时，会在后台线程触发该事件 -> 切回 UI 线程前置窗口
         _singleInstance.ActivationRequested += () =>
         {
             Dispatcher.BeginInvoke(new Action(ShowMainWindow));
@@ -71,8 +62,6 @@ public partial class App : Application
 
         if (!_singleInstance.TryAcquire())
         {
-            // 已有实例在运行：SingleInstanceGuard 内部已请求其前置窗口，
-            // 并弹出“程序已经在运行”的提示框（满足需求：二次打开须明确告知用户）。
             _singleInstance.Dispose();
             _singleInstance = null;
             Shutdown();
@@ -84,17 +73,12 @@ public partial class App : Application
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
-        // ---------- 退出/结束钩子：确保系统代理还原（最高优先级）----------
-        // 正常 WPF 退出
+        // ---------- 退出/结束钩子：确保代理、Hosts 与防火墙还原 ----------
         SessionEnding += (_, _) => EmergencyCleanup();
-
-        // 进程即将结束（包括未处理异常导致 CLR 关闭）
         AppDomain.CurrentDomain.ProcessExit += (_, _) => EmergencyCleanup();
-
-        // 控制台关闭 / 注销 / 关机（GUI 应用也可收到）
         try { SetConsoleCtrlHandler(CtrlHandler, add: true); } catch { }
 
-        // ---------- 组装 DI（手工构造，避免额外容器依赖）----------
+        // ---------- 组装服务并执行启动残留清理 ----------
         BuildServices();
 
         // ---------- 托盘图标 ----------
@@ -120,21 +104,49 @@ public partial class App : Application
     {
         _logger = new AppLogger();
         _proxyGuard = new SystemProxyGuard();
+        _hostsGuard = new HostsRedirectGuard();
         _configService = new ConfigService();
 
-        // 防火墙管理器：规则前缀跟随配置热更新
-        _firewall = new FirewallManager(_configService.Load().FirewallRuleName);
+        var initialConfig = _configService.Load();
+        _firewall = new FirewallManager(initialConfig.FirewallRuleName);
+
+        // 启动自检：清理可能由上次断电/崩溃遗留的临时 Hosts 条目与防火墙规则
+        try { _hostsGuard.Cleanup(); } catch { }
+        try { _firewall.RemoveAll(); } catch { }
+
         _proxyGuard.AttachFirewallManager(_firewall);
+        _proxyGuard.AttachHostsGuard(_hostsGuard);
 
-        // 进程名跟随配置热更新
         _processManager = new ProcessManagerService(() => _configService!.Load().TargetProcessName);
-
+        _linkProbe = new ActiveLinkProbeService(_processManager);
+        _dnsResolver = new SecureDnsResolver();
         _confirmService = new UserConfirmService(Dispatcher);
 
-        _engine = new ProxyEngineService(_confirmService, _processManager, _proxyGuard, _logger, _firewall);
+        _engine = new ProxyEngineService(
+            _confirmService,
+            _processManager,
+            _proxyGuard,
+            _hostsGuard,
+            _linkProbe,
+            _dnsResolver,
+            _logger,
+            _firewall);
 
         _mainViewModel = new MainViewModel(
             _engine, _processManager, _configService, _proxyGuard, _logger, _confirmService);
+
+        _mainViewModel.TrayAlertRequested += (_, msg) =>
+        {
+            try
+            {
+                _trayIcon?.ShowBalloonTip(
+                    7000,
+                    "EFT EndGuard · 流量绕过告警",
+                    msg,
+                    WinForms.ToolTipIcon.Warning);
+            }
+            catch { }
+        };
 
         _logger.Info("==== EFT EndGuard 启动 ====");
     }
@@ -177,7 +189,7 @@ public partial class App : Application
                 _mainViewModel.ToggleProxyCommand.Execute(null);
         };
 
-        var exitItem = new WinForms.ToolStripMenuItem("退出（还原系统代理）");
+        var exitItem = new WinForms.ToolStripMenuItem("退出（还原代理与路由）");
         exitItem.Click += (_, _) => ExitApplication();
 
         menu.Items.Add(showItem);
@@ -194,6 +206,7 @@ public partial class App : Application
             ContextMenuStrip = menu,
         };
         _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
+        _trayIcon.BalloonTipClicked += (_, _) => ShowMainWindow();
     }
 
     public void ShowMainWindow()
@@ -208,7 +221,6 @@ public partial class App : Application
 
         _mainWindow.Activate();
 
-        // 抢到前台（针对被其他窗口遮挡 / 从托盘恢复的情况）
         try
         {
             var hwnd = new System.Windows.Interop.WindowInteropHelper(_mainWindow).Handle;
@@ -217,10 +229,6 @@ public partial class App : Application
         catch { }
     }
 
-    /// <summary>
-    /// 挂接窗口消息：第二个实例启动时会 PostMessage(SingleInstanceGuard.WmShowMainWindow)，
-    /// 本实例收到后在 UI 线程恢复并前置主窗口。
-    /// </summary>
     private void InstallSingleInstanceHook(Window window)
     {
         try
@@ -237,10 +245,8 @@ public partial class App : Application
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        // 兜底路径：第二个实例在命名事件不可用时会 PostMessage 该消息通知本实例前置窗口
         if (msg != 0 && msg == Views.MainWindow.ShowMainWindowMessage)
         {
-            // 已在 UI 线程（窗口消息即 UI 线程派发）
             ShowMainWindow();
             handled = true;
         }
@@ -256,7 +262,6 @@ public partial class App : Application
 
         try
         {
-            // 1) 停引擎（内部会停监听 + 还原系统代理）
             _engine?.StopAsync().Wait(TimeSpan.FromSeconds(4));
         }
         catch (Exception ex)
@@ -264,7 +269,6 @@ public partial class App : Application
             Trace.WriteLine("[App] Stop engine on exit failed: " + ex);
         }
 
-        // 2) 兜底再清一次系统代理（幂等）
         EmergencyCleanup();
 
         try { _trayIcon?.Dispose(); } catch { }
@@ -272,12 +276,13 @@ public partial class App : Application
         try { _customTrayIcon?.Dispose(); } catch { }
         _customTrayIcon = null;
 
+        try { _linkProbe?.Dispose(); } catch { }
         try { _engine?.Dispose(); } catch { }
+        try { _dnsResolver?.Dispose(); } catch { }
         try { _proxyGuard?.Dispose(); } catch { }
 
         _shutdownCompleted = true;
 
-        // 3) 关闭窗口并退出
         Dispatcher.Invoke(() =>
         {
             try { _mainWindow?.ForceClose(); } catch { }
@@ -287,8 +292,10 @@ public partial class App : Application
 
     internal void EmergencyCleanup()
     {
-        // 幂等：可被 ProcessExit / SessionEnding / 手动退出多次调用
-        try { _proxyGuard?.Restore(); }  // Restore 内部会调用 firewall.RemoveAll()
+        try { _hostsGuard?.Cleanup(); }
+        catch (Exception ex) { Trace.WriteLine("[App] Hosts cleanup failed: " + ex); }
+
+        try { _proxyGuard?.Restore(); }
         catch (Exception ex) { Trace.WriteLine("[App] Emergency cleanup failed: " + ex); }
 
         try { _firewall?.RemoveAll(); }
@@ -300,19 +307,15 @@ public partial class App : Application
     // ============================================================
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
-        // UI 线程异常：记录 -> 尽可能还原代理 -> 提示用户
         Trace.WriteLine("[App] DispatcherUnhandledException: " + e.Exception);
         try { _logger?.Error("未处理异常(UI线程)", e.Exception); } catch { }
         EmergencyCleanup();
 
-        System.Windows.MessageBox.Show(
-            "程序发生未处理异常，为防断网已尝试还原系统代理。\n\n" + e.Exception.Message,
+        MessageBox.Show(
+            "程序发生未处理异常，为防断网已尝试还原系统代理与 Hosts 配置。\n\n" + e.Exception.Message,
             "EFT EndGuard", MessageBoxButton.OK, MessageBoxImage.Error);
 
-        // 标记已处理，避免带病继续崩溃循环
         e.Handled = true;
-
-        // 主动安全退出
         ExitApplication();
     }
 
@@ -329,9 +332,6 @@ public partial class App : Application
         e.SetObserved();
     }
 
-    // ============================================================
-    // Console 控制事件（任务管理器结束、注销、关机）
-    // ============================================================
     private delegate bool ConsoleCtrlHandlerDel(uint ctrlType);
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]
@@ -344,7 +344,7 @@ public partial class App : Application
     private static bool CtrlHandler(uint ctrlType)
     {
         (Current as App)?.EmergencyCleanup();
-        return false; // 不拦截系统默认处理
+        return false;
     }
 
     protected override void OnExit(ExitEventArgs e)
@@ -353,17 +353,9 @@ public partial class App : Application
         EmergencyCleanup();
         try { _trayIcon?.Dispose(); } catch { }
 
-        // 释放单实例互斥体，允许后续再次正常启动
         try { _singleInstance?.Dispose(); } catch { }
         _singleInstance = null;
 
         base.OnExit(e);
     }
 }
-
-
-
-
-
-
-

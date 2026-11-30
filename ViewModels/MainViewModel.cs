@@ -1,19 +1,22 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Media;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
+using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using EftEndGuard.Interfaces;
 using EftEndGuard.Models;
 using EftEndGuard.Services;
+using MessageBox = System.Windows.MessageBox;
 
 namespace EftEndGuard.ViewModels;
 
 /// <summary>
-/// 主窗口与系统托盘状态管理：代理开关、实时状态指示灯、最近拦截记录、证书状态、配置调整。
+/// 主窗口与系统托盘状态管理：代理开关、链路健康探针灯、路由摘要、最近拦截记录、证书状态、配置调整。
 /// </summary>
 public sealed class MainViewModel : INotifyPropertyChanged
 {
@@ -28,13 +31,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private AppConfig _config;
     private bool _isBusy;
     private string _statusText = "就绪";
+    private string _routeSummary = "链路未启动";
     private string _certificateStatus = "未知";
     private bool _isProxyRunning;
     private bool _isGameRunning;
     private bool _isCertificateTrusted;
+    private LinkHealthState _linkHealth = LinkHealthState.Idle;
     private string _engineLog = string.Empty;
     private readonly DispatcherTimer _gameWatchTimer;
     private readonly DispatcherTimer _autoSaveTimer;
+
+    /// <summary>检测到流量绕过代理时通知宿主弹出系统托盘气泡。</summary>
+    public event EventHandler<string>? TrayAlertRequested;
 
     public MainViewModel(
         IProxyEngineService engine,
@@ -59,6 +67,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _engine.TrafficObserved += OnTrafficObserved;
         _engine.StatusMessage += OnStatusMessage;
         _engine.EngineLog += OnEngineLog;
+        _engine.LinkHealthChanged += OnLinkHealthChanged;
+        _engine.BypassAlert += OnBypassAlert;
 
         // 命令
         ToggleProxyCommand = new RelayCommand(async () => await ToggleProxyAsync(), () => !IsBusy);
@@ -72,13 +82,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
         OpenLogsCommand = new RelayCommand(OpenLogsDirectory);
         PreviewConfirmCommand = new RelayCommand(async () => await PreviewConfirmAsync(), () => !IsBusy);
 
-        // 定时探测游戏是否在运行（用于状态灯）
         _gameWatchTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _gameWatchTimer.Tick += (_, _) => RefreshGameState();
         _gameWatchTimer.Start();
 
-        // 配置自动保存（防抖 600ms）：界面每次编辑都会触发 Config.PropertyChanged，
-        // 静默片刻后无缝写回 app.config，用户无需点“保存配置”。
         _autoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
         _autoSaveTimer.Tick += (_, _) =>
         {
@@ -87,18 +94,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
         };
 
         IsProxyRunning = _engine.IsRunning;
-        // 启动即检测证书信任状态（无需先启动代理）
+        LinkHealth = _engine.LinkHealth;
+        RouteSummary = _engine.RouteSummary;
+        RefreshGameState();
+
         var certOk = _engine.CheckCertificateTrusted() || _engine.IsCertificateTrusted;
         IsCertificateTrusted = certOk;
         CertificateStatus = certOk ? "已信任（可解密 HTTPS）" : "未信任（点击“修复证书”安装）";
     }
 
     // ---------------- 绑定属性 ----------------
-    /// <summary>实时流量文本（仅显示 心跳 / Bot生成 / 结算 等业务类别，追加写入）。</summary>
     public ObservableCollection<TrafficLogEntry> TrafficLogs { get; } = new();
 
     private string _trafficText = string.Empty;
-    /// <summary>监控文本框内容：新条目追加到末尾（最新在下），并限制最大字符数。</summary>
     public string TrafficText
     {
         get => _trafficText;
@@ -154,6 +162,37 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    public LinkHealthState LinkHealth
+    {
+        get => _linkHealth;
+        private set
+        {
+            if (_linkHealth == value) return;
+            _linkHealth = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(LinkHealthLight));
+            OnPropertyChanged(nameof(IsLinkVerified));
+            OnPropertyChanged(nameof(IsLinkBypassWarning));
+        }
+    }
+
+    public bool IsLinkVerified => LinkHealth == LinkHealthState.VerifiedActive;
+    public bool IsLinkBypassWarning => LinkHealth == LinkHealthState.BypassWarning;
+
+    public string LinkHealthLight => LinkHealth switch
+    {
+        LinkHealthState.WaitingForTraffic => "等待游戏流量",
+        LinkHealthState.VerifiedActive => "已验证过流",
+        LinkHealthState.BypassWarning => "流量绕过告警",
+        _ => "链路待机"
+    };
+
+    public string RouteSummary
+    {
+        get => _routeSummary;
+        private set { _routeSummary = value; OnPropertyChanged(); }
+    }
+
     public bool IsBusy
     {
         get => _isBusy;
@@ -178,7 +217,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
         private set { _certificateStatus = value; OnPropertyChanged(); }
     }
 
-    /// <summary>根证书是否已信任（用于状态徽章颜色绑定）。</summary>
     public bool IsCertificateTrusted
     {
         get => _isCertificateTrusted;
@@ -198,9 +236,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public string ToggleProxyText => IsProxyRunning ? "停止代理" : "启动代理";
 
-    // 状态灯用文本符号（避免额外图片资源）
-    public string ProxyStatusLight => IsProxyRunning ? "● 运行中" : "○ 已停止";
-    public string GameStatusLight => IsGameRunning ? "● 游戏运行中" : "○ 游戏未运行";
+    public string ProxyStatusLight => IsProxyRunning ? "代理运行中" : "代理已停止";
+    public string GameStatusLight => IsGameRunning ? "游戏运行中" : "游戏未运行";
 
     public string TimeoutActionText => Config.TimeoutAction switch
     {
@@ -208,13 +245,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _ => "允许上传",
     };
 
-    // 可选项：超时默认动作（中文显示，SelectedValuePath=Value）。
+    public IReadOnlyList<EnumOption<IngressMode>> IngressModeOptions => EnumOptions.IngressModes;
     public IReadOnlyList<EnumOption<InterceptDecision>> TimeoutActionOptions => EnumOptions.TimeoutActions;
-
-    /// <summary>热键触发模式选项（中文显示）。</summary>
     public IReadOnlyList<EnumOption<HotkeyTriggerMode>> TriggerModeOptions => EnumOptions.TriggerModes;
 
-    /// <summary>当前是否为长按模式（用于界面按需显示“长按毫秒数”输入框）。</summary>
     public bool IsHoldMode => Config.HotkeyTriggerMode == HotkeyTriggerMode.Hold;
 
     // ---------------- 命令 ----------------
@@ -227,8 +261,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ICommand RepairCertificateCommand { get; }
     public ICommand UninstallCertificateCommand { get; }
     public ICommand OpenLogsCommand { get; }
-
-    /// <summary>测试用：无需真实拦截，直接预览结算确认弹窗样式；倒计时结束后自动关闭。</summary>
     public ICommand PreviewConfirmCommand { get; }
 
     private async Task ToggleProxyAsync()
@@ -240,6 +272,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 await _engine.StopAsync();
                 IsProxyRunning = false;
+                LinkHealth = _engine.LinkHealth;
+                RouteSummary = _engine.RouteSummary;
             }
             else
             {
@@ -250,47 +284,46 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     return;
                 }
 
-                // 启动前提醒用户正确的运行环境与操作顺序
-                var confirm = System.Windows.MessageBox.Show(
-                    "请确认以下事项后再启动代理：\n\n" +
-                    "1. 请将游戏设置为「窗口化」或「全屏窗口」模式运行（不要使用独占全屏）。\n" +
-                    "2. 请先启动加速器（确保网络代理链路就绪）。\n" +
-                    "3. 再启动本工具的代理。\n\n" +
-                    "是否已按以上顺序准备就绪，立即启动代理？",
-                    "启动代理前的确认",
-                    System.Windows.MessageBoxButton.OKCancel,
-                    System.Windows.MessageBoxImage.Information);
-                if (confirm != System.Windows.MessageBoxResult.OK)
+                // 智能时序自检：若游戏已提前启动且当前仅配置为单一系统代理模式，Unity 可能已缓存启动时的无代理状态
+                if (Config.IngressMode == IngressMode.SystemProxy && _processManager.IsTargetRunning())
                 {
-                    StatusText = "已取消启动代理";
-                    return;
+                    var choice = MessageBox.Show(
+                        "检测到游戏（" + Config.NormalizedProcessName + "）已经在运行！\n\n" +
+                        "由于游戏引擎会在启动时缓存当时的系统代理状态，游戏运行后才开启单一「系统代理」可能无法接管本局流量。\n\n" +
+                        "· 点击【是(Y)】：自动升级为「双擎混合模式」启动（通过本地透明回环免重启接管）；\n" +
+                        "· 点击【否(N)】：仍以当前模式启动（建议随后重启一次游戏）；\n" +
+                        "· 点击【取消】：放弃启动。",
+                        "启动时序智能提醒",
+                        MessageBoxButton.YesNoCancel,
+                        MessageBoxImage.Question);
+
+                    if (choice == MessageBoxResult.Cancel)
+                    {
+                        StatusText = "已取消启动代理";
+                        return;
+                    }
+                    if (choice == MessageBoxResult.Yes)
+                    {
+                        Config.IngressMode = IngressMode.DualHybrid;
+                    }
                 }
 
                 _configService.TrySave(Config);
                 await _engine.StartAsync(Config);
                 IsProxyRunning = _engine.IsRunning;
+                LinkHealth = _engine.LinkHealth;
+                RouteSummary = _engine.RouteSummary;
                 IsCertificateTrusted = _engine.IsCertificateTrusted;
                 CertificateStatus = _engine.IsCertificateTrusted ? "已信任（可解密 HTTPS）" : "未信任";
-                _logger.Info("代理已启动，等待用户验证日志");
-
-                // 启动后提醒用户如何验证是否生效：查看日志是否有记录
-                if (IsProxyRunning)
-                {
-                    System.Windows.MessageBox.Show(
-                        "代理已启动。\n\n" +
-                        "请现在打开游戏，然后切换回本工具查看「监控日志」是否有记录：\n\n" +
-                        "· 如果日志能正常记录到游戏流量，说明启动成功。\n" +
-                        "· 如果没有记录，说明启动失败，请检查加速器是否已开启、游戏是否为窗口化/全屏窗口模式，以及系统代理是否被其他软件占用。",
-                        "代理已启动 - 请验证日志",
-                        System.Windows.MessageBoxButton.OK,
-                        System.Windows.MessageBoxImage.Information);
-                }
+                _logger.Info("代理已启动 -> " + RouteSummary);
             }
         }
         catch (Exception ex)
         {
             StatusText = "操作失败：" + ex.Message;
             IsProxyRunning = _engine.IsRunning;
+            LinkHealth = _engine.LinkHealth;
+            RouteSummary = _engine.RouteSummary;
         }
         finally
         {
@@ -344,7 +377,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         try
         {
             await _engine.ApplyConfigAsync(Config);
-            StatusText = "配置已应用，代理已按新参数重启";
+            RouteSummary = _engine.RouteSummary;
+            LinkHealth = _engine.LinkHealth;
+            StatusText = "配置已应用，代理已按新参数热重启";
         }
         catch (Exception ex)
         {
@@ -364,7 +399,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     private void RestartSystemProxy()
     {
-        // 用户手动兜底：清除残留的 127.0.0.1 代理，恢复直连/原始配置
         try
         {
             if (IsProxyRunning)
@@ -374,7 +408,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }
 
             _proxyGuard.ForceClearLoopback();
-            StatusText = "已请求清除系统代理残留（WinINet + 注册表）";
+            StatusText = "已清除系统代理、Hosts 与防火墙残留";
         }
         catch (Exception ex)
         {
@@ -410,14 +444,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
         IsBusy = true;
         try
         {
-            // 确认操作：卸载后需重新“修复证书”才能再次解密 HTTPS
-            var confirm = System.Windows.MessageBox.Show(
+            var confirm = MessageBox.Show(
                 "将从系统受信任根证书存储中卸载本工具根证书（用户级 + 机器级）。\n\n" +
                 "卸载后本工具将无法解密目标域名的 HTTPS，需要时请点「一键安装 / 修复证书」重新安装。\n\n确定卸载吗？",
                 "卸载根证书",
-                System.Windows.MessageBoxButton.OKCancel,
-                System.Windows.MessageBoxImage.Warning);
-            if (confirm != System.Windows.MessageBoxResult.OK)
+                MessageBoxButton.OKCancel,
+                MessageBoxImage.Warning);
+            if (confirm != MessageBoxResult.OK)
             {
                 StatusText = "已取消卸载证书";
                 return;
@@ -430,6 +463,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 : "未信任（点击“修复证书”安装）";
             StatusText = stillTrusted ? "根证书卸载未彻底" : "根证书已卸载";
             IsProxyRunning = _engine.IsRunning;
+            LinkHealth = _engine.LinkHealth;
+            RouteSummary = _engine.RouteSummary;
             _logger.Info("卸载根证书 -> stillTrusted=" + stillTrusted);
         }
         catch (Exception ex)
@@ -467,21 +502,17 @@ public sealed class MainViewModel : INotifyPropertyChanged
         IsBusy = true;
         try
         {
-            // 构造一条与真实结算一致的示例请求（仅 request-line + 头摘要，不含 Body）
             var sample = new ConfirmRequest(
                 "POST",
-                string.IsNullOrWhiteSpace(Config.TargetHost) ? "gw-pve.example.com" : Config.TargetHost,
+                "gw-pve.escapefromtarkov.com",
                 string.IsNullOrWhiteSpace(Config.InterceptPath) ? "/client/match/local/end" : Config.InterceptPath,
                 "",
                 "POST " + (string.IsNullOrWhiteSpace(Config.InterceptPath) ? "/client/match/local/end" : Config.InterceptPath) + "\n" +
-                "Host: " + (string.IsNullOrWhiteSpace(Config.TargetHost) ? "gw-pve.example.com" : Config.TargetHost) + "\n" +
+                "Host: gw-pve.escapefromtarkov.com\n" +
                 "Content-Type: application/json\n" +
                 "Content-Length: 96");
 
             StatusText = "预览确认弹窗中…（倒计时结束后自动关闭）";
-
-            // 复用与代理完全相同的确认服务显示弹窗；此处传默认 CancellationToken。
-            // 倒计时结束 -> TimeoutDefault -> 映射为配置的 TimeoutAction -> 弹窗关闭。
             var decision = await _confirmService.RequestDecisionAsync(sample, Config);
 
             StatusText = decision switch
@@ -502,16 +533,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
             IsBusy = false;
         }
     }
+
     private void OnConfigPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        // 模式切换时刷新 IsHoldMode（控制长按毫秒输入框显隐）
         if (e.PropertyName == nameof(AppConfig.HotkeyTriggerMode))
             OnPropertyChanged(nameof(IsHoldMode));
 
         if (e.PropertyName == nameof(AppConfig.TimeoutAction))
             OnPropertyChanged(nameof(TimeoutActionText));
 
-        // 防抖：重置计时器，静默 600ms 后统一落盘
         _autoSaveTimer.Stop();
         _autoSaveTimer.Start();
     }
@@ -520,8 +550,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         try
         {
-            // 允许中间态（如端口暂时为空=0）不阻塞编辑，但仍尽力保存合法字段；
-            // 校验失败时不覆盖磁盘（避免把非法中间值写坏），仅记录状态。
             var err = Config.Validate();
             if (err is not null)
             {
@@ -529,54 +557,69 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 return;
             }
 
-            if (_configService.TrySave(Config))
-                System.Diagnostics.Debug.WriteLine("[MainViewModel] 配置已自动保存");
+            _configService.TrySave(Config);
         }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine("[MainViewModel] 自动保存失败: " + ex.Message);
-        }
+        catch { }
     }
+
     // ---------------- 事件处理 ----------------
-    private void OnTrafficObserved(object? sender, TrafficLogEntry entry)
+    private void OnLinkHealthChanged(object? sender, LinkHealthState state)
     {
-        // 仅显示 心跳 / Bot生成 / 结算 / 其他 四类业务流量（诊断模式下的其它非目标 Host 也归“其他”，
-        // 但通常开关关闭时根本不会收到这些）。这里统一按分类过滤，确保只展示需要的四类。
-        if (entry.Category is not ("心跳" or "Bot生成" or "结算" or "其他"))
-            return;
-
-        // entry.ToString() => "[HH:mm:ss] METHOD host/path | 分类 | 状态"
-        // 文本模式：每条记录独占一行，统一使用 '\n' 作为换行符（TextBox 以 AcceptsReturn 正常渲染）。
-        var line = entry.ToString();
-
         _dispatcher.BeginInvoke(() =>
         {
-            var sb = new System.Text.StringBuilder(TrafficText);
-
-            // 若已有内容且末尾尚无换行，先补一个换行，确保新条目从新的一行开始。
-            if (sb.Length > 0 && sb[^1] != '\n')
-                sb.Append('\n');
-
-            sb.Append(line).Append('\n');
-
-            // 超长时裁剪：保留后半段（较新的内容），并从行边界起裁，避免半行。
-            if (sb.Length > MaxTrafficTextChars)
-            {
-                var text = sb.ToString();
-                var cut = text.Length - MaxTrafficTextChars;
-                var newlineAfterCut = text.IndexOf('\n', cut);
-                TrafficText = newlineAfterCut >= 0 ? text[(newlineAfterCut + 1)..] : text[cut..];
-            }
-            else
-            {
-                TrafficText = sb.ToString();
-            }
+            LinkHealth = state;
+            RouteSummary = _engine.RouteSummary;
         });
+    }
+
+    private void OnBypassAlert(object? sender, string message)
+    {
+        _dispatcher.BeginInvoke(() =>
+        {
+            StatusText = "⚠ 告警：检测到游戏直连绕过守卫！请切换「双擎混合模式」或调整加速器为路由模式";
+            AppendTrafficLine($"[{DateTime.Now:HH:mm:ss}] [主动探针告警] {message.Replace('\n', ' ')}");
+            try { SystemSounds.Hand.Play(); } catch { }
+            TrayAlertRequested?.Invoke(this, message);
+        });
+    }
+
+    private void OnTrafficObserved(object? sender, TrafficLogEntry entry)
+    {
+        if (entry.Category is not ("心跳" or "Bot生成" or "结算" or "其他" or "防火墙" or "进程管理"))
+            return;
+
+        var line = entry.ToString();
+        _dispatcher.BeginInvoke(() => AppendTrafficLine(line));
+    }
+
+    private void AppendTrafficLine(string line)
+    {
+        var sb = new System.Text.StringBuilder(TrafficText);
+        if (sb.Length > 0 && sb[^1] != '\n')
+            sb.Append('\n');
+
+        sb.Append(line).Append('\n');
+
+        if (sb.Length > MaxTrafficTextChars)
+        {
+            var text = sb.ToString();
+            var cut = text.Length - MaxTrafficTextChars;
+            var newlineAfterCut = text.IndexOf('\n', cut);
+            TrafficText = newlineAfterCut >= 0 ? text[(newlineAfterCut + 1)..] : text[cut..];
+        }
+        else
+        {
+            TrafficText = sb.ToString();
+        }
     }
 
     private void OnStatusMessage(object? sender, string msg)
     {
-        _dispatcher.BeginInvoke(() => StatusText = msg);
+        _dispatcher.BeginInvoke(() =>
+        {
+            StatusText = msg;
+            RouteSummary = _engine.RouteSummary;
+        });
     }
 
     private void OnEngineLog(object? sender, string msg)
@@ -584,7 +627,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _dispatcher.BeginInvoke(() =>
         {
             EngineLog = $"[{DateTime.Now:HH:mm:ss}] {msg}" + Environment.NewLine + EngineLog;
-            // 限制长度
             if (EngineLog.Length > 8000)
                 EngineLog = EngineLog[..8000];
         });
@@ -603,18 +645,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         (KillGameCommand as RelayCommand)?.RaiseCanExecuteChanged();
     }
 
-    // ---------------- INotifyPropertyChanged ----------------
     public event PropertyChangedEventHandler? PropertyChanged;
 
     private void OnPropertyChanged([CallerMemberName] string? name = null)
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
-
-
-
-
-
-
-
-
-

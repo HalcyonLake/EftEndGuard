@@ -3,15 +3,14 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="EFT EndGuard · 战局结算守卫"
         Icon="pack://application:,,,/Assets/app.ico"
-        Height="880" Width="1080"
-        MinHeight="750" MinWidth="920"
+        Height="930" Width="1100"
+        MinHeight="800" MinWidth="960"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource SurfaceBrush}"
         FontFamily="Microsoft YaHei UI"
         Foreground="{StaticResource OnSurfaceBrush}">
 
     <Window.Resources>
-        <!-- 修复 Md3TextField 高度与文字垂直居中裁切问题 -->
         <Style x:Key="Md3TextField" TargetType="TextBox">
             <Setter Property="Background" Value="{StaticResource SurfaceContainerLowBrush}"/>
             <Setter Property="Foreground" Value="{StaticResource OnSurfaceBrush}"/>
@@ -60,7 +59,6 @@
             </Setter>
         </Style>
 
-        <!-- 同步保障 Md3ComboBox 高度与内边距一致 -->
         <Style x:Key="Md3ComboBoxFixed" TargetType="ComboBox" BasedOn="{StaticResource Md3ComboBox}">
             <Setter Property="Height" Value="34"/>
             <Setter Property="MinHeight" Value="34"/>
@@ -74,11 +72,11 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*" MinHeight="180"/>
+            <RowDefinition Height="*" MinHeight="160"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- ========== Top App Bar (无边框) ========== -->
+        <!-- ========== Top App Bar ========== -->
         <Grid Grid.Row="0" Margin="4,0,4,10">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
@@ -87,7 +85,7 @@
 
             <StackPanel Grid.Column="0" VerticalAlignment="Center">
                 <TextBlock Text="EFT EndGuard" Style="{StaticResource Md3TitleLarge}"/>
-                <TextBlock Text="纯外部 L7 观测 · 仅解密目标网关 · 结算由你决定"
+                <TextBlock Text="全加速器自适应串联 · 双擎接入 + DoH 防污染 · 结算由你决定"
                            Style="{StaticResource Md3BodySmall}" Margin="0,3,0,0"/>
             </StackPanel>
 
@@ -96,8 +94,10 @@
                 <Button Content="测试弹窗"
                         Command="{Binding PreviewConfirmCommand}"
                         Style="{StaticResource Md3OutlinedButton}"
-                        Height="36" Margin="0,0,12,0"
+                        Height="36" Margin="0,0,10,0"
                         ToolTip="预览结算确认弹窗样式；倒计时结束后自动关闭"/>
+
+                <!-- 代理状态灯 -->
                 <Border Style="{StaticResource Md3Chip}">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock Text="●" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0">
@@ -116,6 +116,35 @@
                                    Foreground="{StaticResource OnSurfaceBrush}" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Border>
+
+                <!-- 主动探针链路状态灯 -->
+                <Border Style="{StaticResource Md3Chip}"
+                        ToolTip="实时比对游戏公网连接与本地代理过流情况：收到网关流量即变绿灯；若检测到游戏绕过守卫直连则变红告警">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="●" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Foreground" Value="#7C8794"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsProxyRunning}" Value="True">
+                                            <Setter Property="Foreground" Value="#64B5F6"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding IsLinkVerified}" Value="True">
+                                            <Setter Property="Foreground" Value="#5FD08A"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding IsLinkBypassWarning}" Value="True">
+                                            <Setter Property="Foreground" Value="#FF6B6B"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                        <TextBlock Text="{Binding LinkHealthLight}" FontSize="12"
+                                   Foreground="{StaticResource OnSurfaceBrush}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- 游戏进程状态灯 -->
                 <Border Style="{StaticResource Md3Chip}">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock Text="●" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0">
@@ -140,16 +169,15 @@
         <!-- ========== 上部：左控制 + 右配置 ========== -->
         <Grid Grid.Row="1" Margin="0,0,0,10">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="336"/>
+                <ColumnDefinition Width="346"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
 
             <!-- 左：控制卡片 -->
             <Border Grid.Column="0" Style="{StaticResource Md3Card}" Padding="16,14" Margin="0,0,14,0">
                 <StackPanel>
-                    <TextBlock Text="代理控制" Style="{StaticResource Md3TitleMedium}" Margin="2,0,0,10"/>
+                    <TextBlock Text="代理与链路控制" Style="{StaticResource Md3TitleMedium}" Margin="2,0,0,10"/>
 
-                    <!-- Filled Button: 主开关 -->
                     <Button Content="{Binding ToggleProxyText}"
                             Command="{Binding ToggleProxyCommand}"
                             Style="{StaticResource Md3FilledButton}"
@@ -158,9 +186,12 @@
                             Margin="0,0,0,8"/>
 
                     <TextBlock Text="{Binding StatusText}" Style="{StaticResource Md3BodySmall}"
+                               TextWrapping="Wrap" Margin="2,0,0,4"/>
+
+                    <TextBlock Text="{Binding RouteSummary}" FontSize="11.5"
+                               Foreground="{StaticResource PrimaryBrush}"
                                TextWrapping="Wrap" Margin="2,0,0,8"/>
 
-                    <!-- Tonal: 保存/重载 -->
                     <Grid Margin="0,0,0,6">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -173,7 +204,6 @@
                                 Style="{StaticResource Md3TonalButton}" Height="34" Padding="12,4"/>
                     </Grid>
 
-                    <!-- Error Filled: 强杀 / Outlined: 清理代理 -->
                     <Grid Margin="0,0,0,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -188,12 +218,11 @@
 
                     <!-- 证书 -->
                     <Border Background="{StaticResource SurfaceContainerLowBrush}" CornerRadius="16"
-                            Padding="12,10" Margin="0,10,0,8">
+                            Padding="12,9" Margin="0,10,0,8">
                         <StackPanel>
                             <Grid Margin="0,0,0,4">
                                 <TextBlock Text="根证书状态" Style="{StaticResource Md3LabelSmall}"
                                            VerticalAlignment="Center"/>
-                                <!-- 信任状态徽章 -->
                                 <Border HorizontalAlignment="Right" CornerRadius="10" Padding="8,2">
                                     <Border.Style>
                                         <Style TargetType="Border">
@@ -236,23 +265,34 @@
                     </Border>
 
                     <!-- 开关区 -->
+                    <CheckBox Content="自动串联上游代理并实时守护"
+                              IsChecked="{Binding Config.AutoChainUpstreamProxy}"
+                              Style="{StaticResource Md3Switch}" Margin="2,0,0,5"
+                              ToolTip="自动识别并串联 Clash/加速器系统代理，并在新虚拟网卡上线或代理被覆盖时自动自愈"/>
+                    <CheckBox Content="内置 DoH 防污染解析回源"
+                              IsChecked="{Binding Config.EnableSecureDns}"
+                              Style="{StaticResource Md3Switch}" Margin="2,0,0,5"
+                              ToolTip="解决进程模式下本工具独立出站遭遇运营商 DNS 污染问题，并自动优选低延迟节点"/>
+                    <CheckBox Content="主动检测游戏流量绕过并告警"
+                              IsChecked="{Binding Config.EnableActiveLinkProbe}"
+                              Style="{StaticResource Md3Switch}" Margin="2,0,0,5"
+                              ToolTip="实时检测游戏是否绕过本工具直连公网 443，一旦绕过立即变红告警"/>
                     <CheckBox Content="启动时自动开启代理"
                               IsChecked="{Binding Config.AutoStartProxy}"
-                              Style="{StaticResource Md3Switch}" Margin="2,0,0,6"/>
+                              Style="{StaticResource Md3Switch}" Margin="2,0,0,5"/>
                     <CheckBox Content="拦截时播放提示音"
                               IsChecked="{Binding Config.PlaySoundOnIntercept}"
-                              Style="{StaticResource Md3Switch}" Margin="2,0,0,6"/>
+                              Style="{StaticResource Md3Switch}" Margin="2,0,0,5"/>
                     <CheckBox Content="诊断：记录全部流量（含非目标 Host）"
                               IsChecked="{Binding Config.LogAllTraffic}"
-                              Style="{StaticResource Md3Switch}" Margin="2,0,0,0"
-                              ToolTip="排查“流量是否真的经过本工具”时开启；会记录所有经过代理的请求，仅用于诊断"/>
+                              Style="{StaticResource Md3Switch}" Margin="2,0,0,0"/>
                 </StackPanel>
             </Border>
 
             <!-- 右：配置卡片 -->
             <Border Grid.Column="1" Style="{StaticResource Md3Card}" Padding="16,14" Margin="0">
                 <StackPanel>
-                    <TextBlock Text="拦截配置" Style="{StaticResource Md3TitleMedium}" Margin="2,0,0,10"/>
+                    <TextBlock Text="兼容模式与拦截配置" Style="{StaticResource Md3TitleMedium}" Margin="2,0,0,10"/>
 
                     <Grid>
                         <Grid.ColumnDefinitions>
@@ -266,38 +306,56 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
-                        <!-- Row 0 -->
+                        <!-- Row 0: 接入模式 + 上游代理 -->
                         <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,8">
+                            <TextBlock Text="流量接入模式（兼容全部加速器）" Style="{StaticResource Md3LabelSmall}" Margin="2,0,0,4"/>
+                            <ComboBox Style="{StaticResource Md3ComboBoxFixed}"
+                                      ItemsSource="{Binding IngressModeOptions}"
+                                      DisplayMemberPath="Display"
+                                      SelectedValuePath="Value"
+                                      SelectedValue="{Binding Config.IngressMode, UpdateSourceTrigger=PropertyChanged}"
+                                      ToolTip="推荐默认「自适应系统代理」；若加速器进程模式强行绕过系统代理或游戏已提前运行，可切换「双擎混合」"/>
+                        </StackPanel>
+                        <StackPanel Grid.Row="0" Grid.Column="2" Margin="0,0,0,8">
+                            <TextBlock Text="手动上游代理（留空则自动探测串联）" Style="{StaticResource Md3LabelSmall}" Margin="2,0,0,4"/>
+                            <TextBox Style="{StaticResource Md3TextField}"
+                                     Text="{Binding Config.CustomUpstreamProxy, UpdateSourceTrigger=PropertyChanged}"
+                                     ToolTip="可留空自动识别系统代理；也可手动填写如 127.0.0.1:7890 或 socks5://127.0.0.1:10808"/>
+                        </StackPanel>
+
+                        <!-- Row 1: 监听端口 + 倒计时 -->
+                        <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,0,8">
                             <TextBlock Text="监听端口" Style="{StaticResource Md3LabelSmall}" Margin="2,0,0,4"/>
                             <TextBox Style="{StaticResource Md3TextField}"
                                      Text="{Binding Config.ListenPort, UpdateSourceTrigger=PropertyChanged}"/>
                         </StackPanel>
-                        <StackPanel Grid.Row="0" Grid.Column="2" Margin="0,0,0,8">
+                        <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,8">
                             <TextBlock Text="倒计时秒数（5–30 秒）" Style="{StaticResource Md3LabelSmall}" Margin="2,0,0,4"/>
                             <TextBox Style="{StaticResource Md3TextField}"
                                      Text="{Binding Config.CountdownSeconds, UpdateSourceTrigger=PropertyChanged}"
                                      ToolTip="允许设置范围：5–30 秒"/>
                         </StackPanel>
 
-                        <!-- Row 1: Target Host -->
-                        <StackPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,8">
-                            <TextBlock Text="目标 Host（自动忽略顶级域名后缀，支持 * 通配与逗号分隔）" Style="{StaticResource Md3LabelSmall}" Margin="2,0,0,4"/>
+                        <!-- Row 2: Target Host -->
+                        <StackPanel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,8">
+                            <TextBlock Text="目标 Host（支持 Host + TLS SNI 双重识别、* 通配、自动忽略顶级后缀）" Style="{StaticResource Md3LabelSmall}" Margin="2,0,0,4"/>
                             <TextBox Style="{StaticResource Md3TextField}"
                                      Text="{Binding Config.TargetHost, UpdateSourceTrigger=PropertyChanged}"
-                                     ToolTip="默认 gw-pve.escapefromtarkov（自动匹配 .com / .ru 等任意顶级域名，可手动修改；多个规则请用英文逗号分隔）"/>
+                                     ToolTip="默认 gw-pve*.escapefromtarkov, prod*.escapefromtarkov（兼容任意顶级域名及分片节点）"/>
                         </StackPanel>
 
-                        <!-- Row 2: Intercept Path -->
-                        <StackPanel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,8">
+                        <!-- Row 3: Intercept Path -->
+                        <StackPanel Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,8">
                             <TextBlock Text="拦截 Path（命中即挂起）" Style="{StaticResource Md3LabelSmall}" Margin="2,0,0,4"/>
                             <TextBox Style="{StaticResource Md3TextField}"
                                      Text="{Binding Config.InterceptPath, UpdateSourceTrigger=PropertyChanged}"/>
                         </StackPanel>
 
-                        <!-- Row 3: 超时动作 + 触发模式 -->
-                        <StackPanel Grid.Row="3" Grid.Column="0" Margin="0,0,0,8">
+                        <!-- Row 4: 超时动作 + 触发模式 -->
+                        <StackPanel Grid.Row="4" Grid.Column="0" Margin="0,0,0,8">
                             <TextBlock Text="超时默认动作" Style="{StaticResource Md3LabelSmall}" Margin="2,0,0,4"/>
                             <ComboBox Style="{StaticResource Md3ComboBoxFixed}"
                                       ItemsSource="{Binding TimeoutActionOptions}"
@@ -305,7 +363,7 @@
                                       SelectedValuePath="Value"
                                       SelectedValue="{Binding Config.TimeoutAction, UpdateSourceTrigger=PropertyChanged}"/>
                         </StackPanel>
-                        <StackPanel Grid.Row="3" Grid.Column="2" Margin="0,0,0,8">
+                        <StackPanel Grid.Row="4" Grid.Column="2" Margin="0,0,0,8">
                             <TextBlock Text="触发模式" Style="{StaticResource Md3LabelSmall}" Margin="2,0,0,4"/>
                             <ComboBox Style="{StaticResource Md3ComboBoxFixed}"
                                       ItemsSource="{Binding TriggerModeOptions}"
@@ -314,8 +372,8 @@
                                       SelectedValue="{Binding Config.HotkeyTriggerMode, UpdateSourceTrigger=PropertyChanged}"/>
                         </StackPanel>
 
-                        <!-- Row 4: 允许热键 + 拒绝热键 + 长按毫秒数（三列紧凑排列） -->
-                        <Grid Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,4">
+                        <!-- Row 5: 允许热键 + 拒绝热键 + 长按毫秒数 -->
+                        <Grid Grid.Row="5" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,4">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="14"/>
@@ -343,7 +401,7 @@
                         </Grid>
                     </Grid>
 
-                    <CheckBox Content="拒绝时对游戏启用防火墙出站阻断（冷却后自动解除）"
+                    <CheckBox Content="拒绝时对游戏真实路径启用毫秒级防火墙阻断 + 内核 TCP 重置（冷却后自动解除）"
                               IsChecked="{Binding Config.EnableFirewallBlockOnReject}"
                               Style="{StaticResource Md3Switch}" Margin="2,6,0,0"/>
                 </StackPanel>
@@ -423,4 +481,3 @@
         </Border>
     </Grid>
 </Window>
-

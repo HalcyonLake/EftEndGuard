@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using EftEndGuard.Models;
@@ -13,6 +13,9 @@ public interface IProcessManagerService
 
     /// <summary>获取当前正在运行的目标进程 PID 列表（可能有多个实例）。</summary>
     IReadOnlyList<int> GetTargetProcessIds();
+
+    /// <summary>获取当前正在运行的目标进程完整可执行文件绝对路径列表（供防火墙精确按路径封禁）。</summary>
+    IReadOnlyList<string> GetTargetExecutablePaths();
 
     /// <summary>
     /// 强杀所有目标进程（TerminateProcess 语义）。返回被成功终止的进程数。

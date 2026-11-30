@@ -1,19 +1,29 @@
-﻿using System;
+using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
+using System.IO;
+using System.Linq;
 
 namespace EftEndGuard.Services;
 
 /// <summary>
-/// 通过 netsh advfirewall 毫秒级添加/删除针对游戏主程序的临时出站阻断规则。
-/// 用于“拒绝”时的断网双保险：在强杀前先阻断出站，确保卡住的结算包无法在我方销毁会话的瞬间“漏网”。
-/// 规则带唯一名称前缀，可被 <see cref="RemoveAll"/> 在退出时兜底清理，绝不留残余。
+/// 毫秒级防火墙临时出站阻断管理器（优先原生 Windows Firewall COM HNetCfg.FwPolicy2，兜底 netsh）。
+///
+/// 关键修复：
+/// - Windows 防火墙按程序阻断必须传入完整绝对路径（如 D:\...\EscapeFromTarkov.exe），仅传文件名不会命中实际进程；
+/// - 优先采用进程内 COM 接口直接操作防火墙规则表（耗时 ~2-5ms，无需拉起 netsh.exe 外部进程）；
+/// - 规则带唯一名称前缀，在冷却结束、正常退出及异常崩溃兜底时调用 <see cref="RemoveAll"/> 全量清理。
 /// </summary>
 public sealed class FirewallManager
 {
+    private const int NET_FW_ACTION_BLOCK = 0;
+    private const int NET_FW_RULE_DIR_OUT = 2;
+    private const int NET_FW_PROFILE2_ALL = int.MaxValue;
+
     private readonly string _rulePrefix;
     private readonly object _gate = new();
-    private string? _activeRuleName;
+    private readonly List<string> _activeRuleNames = new();
 
     public FirewallManager(string ruleNamePrefix)
     {
@@ -21,50 +31,37 @@ public sealed class FirewallManager
     }
 
     /// <summary>
-    /// 添加临时出站阻断规则（针对指定 exe；若 exe 路径未知则按程序名阻断所有匹配）。返回是否成功。
-    /// 会先清理同名旧规则，保证幂等。
+    /// 针对目标游戏的一个或多个完整可执行文件路径添加毫秒级出站阻断规则。
     /// </summary>
-    public bool AddBlock(string executablePathOrName)
+    public bool AddBlockForPaths(IReadOnlyCollection<string> executableFullPaths)
     {
-        if (string.IsNullOrWhiteSpace(executablePathOrName))
+        if (executableFullPaths is null || executableFullPaths.Count == 0)
+            return false;
+
+        var validPaths = executableFullPaths
+            .Where(p => !string.IsNullOrWhiteSpace(p) && Path.IsPathRooted(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (validPaths.Count == 0)
             return false;
 
         lock (_gate)
         {
-            try
+            RemoveAllInternal();
+
+            bool anySuccess = false;
+            int idx = 0;
+            foreach (var fullPath in validPaths)
             {
-                var ruleName = $"{_rulePrefix}_{DateTime.Now:HHmmssfff}";
-                // 先清理所有本工具残留规则，避免规则叠加
-                RemoveAllInternal();
-
-                // 依据是否为完整路径选择 program= 或 service 名称过滤
-                var target = executablePathOrName.Trim();
-                string programArg;
-                if (target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                    programArg = $"program=\"{target}\"";
-                else
-                    programArg = $"program=\"{target}.exe\"";
-
-                // dir=out action=block：阻断出站
-                var args =
-                    $"advfirewall firewall add rule name=\"{ruleName}\" " +
-                    $"dir=out action=block {programArg} enable=yes profile=any";
-
-                var (ok, output) = RunNetsh(args);
-                if (ok)
+                var ruleName = $"{_rulePrefix}_{DateTime.Now:HHmmssfff}_{idx++}";
+                if (TryAddRuleViaCom(ruleName, fullPath) || TryAddRuleViaNetsh(ruleName, fullPath))
                 {
-                    _activeRuleName = ruleName;
-                    return true;
+                    _activeRuleNames.Add(ruleName);
+                    anySuccess = true;
                 }
-
-                Debug.WriteLine($"[FirewallManager] add rule failed: {output}");
-                return false;
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("[FirewallManager] AddBlock error: " + ex);
-                return false;
-            }
+            return anySuccess;
         }
     }
 
@@ -73,12 +70,16 @@ public sealed class FirewallManager
     {
         lock (_gate)
         {
-            if (string.IsNullOrEmpty(_activeRuleName))
+            if (_activeRuleNames.Count == 0)
                 return;
 
             try
             {
-                RunNetsh($"advfirewall firewall delete rule name=\"{_activeRuleName}\"");
+                if (!TryRemoveRulesByNamesViaCom(_activeRuleNames))
+                {
+                    foreach (var name in _activeRuleNames)
+                        RunNetsh($"advfirewall firewall delete rule name=\"{name}\"");
+                }
             }
             catch (Exception ex)
             {
@@ -86,26 +87,31 @@ public sealed class FirewallManager
             }
             finally
             {
-                _activeRuleName = null;
+                _activeRuleNames.Clear();
             }
         }
     }
 
-    /// <summary>删除所有以本工具前缀命名的残留规则（退出兜底）。</summary>
+    /// <summary>删除所有以本工具前缀命名的残留规则（启动自检与退出兜底）。</summary>
     public void RemoveAll()
     {
         lock (_gate)
         {
             try { RemoveAllInternal(); }
             catch (Exception ex) { Debug.WriteLine("[FirewallManager] RemoveAll error: " + ex); }
-            _activeRuleName = null;
+            _activeRuleNames.Clear();
         }
     }
 
     private void RemoveAllInternal()
     {
-        // 枚举所有出站规则名，删除以本工具前缀命名的规则，实现真正的“万无一失”清理。
-        // netsh show rule 会输出块格式，规则名在 "规则名称:" / "Rule Name:" 行。
+        if (TryRemoveAllByPrefixViaCom(_rulePrefix))
+        {
+            _activeRuleNames.Clear();
+            return;
+        }
+
+        // COM 不可用时回退 netsh 枚举清理
         var (ok, output) = RunNetsh("advfirewall firewall show rule name=all dir=out");
         if (ok && !string.IsNullOrEmpty(output))
         {
@@ -114,7 +120,6 @@ public sealed class FirewallManager
                 var line = rawLine.Trim();
                 string? ruleName = null;
 
-                // 中文 / 英文 netsh 输出的规则名标签
                 int idx = line.IndexOf("规则名称:", StringComparison.Ordinal);
                 if (idx >= 0)
                     ruleName = line[(idx + "规则名称:".Length)..].Trim();
@@ -133,45 +138,147 @@ public sealed class FirewallManager
             }
         }
 
-        // 兜底：精确删除当前已知活动规则
-        if (!string.IsNullOrEmpty(_activeRuleName))
+        foreach (var active in _activeRuleNames)
+            RunNetsh($"advfirewall firewall delete rule name=\"{active}\"");
+
+        _activeRuleNames.Clear();
+    }
+
+    private static bool TryAddRuleViaCom(string ruleName, string fullExePath)
+    {
+        try
         {
-            RunNetsh($"advfirewall firewall delete rule name=\"{_activeRuleName}\"");
+            var policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+            var ruleType = Type.GetTypeFromProgID("HNetCfg.FwRule");
+            if (policyType is null || ruleType is null)
+                return false;
+
+            dynamic? policy = Activator.CreateInstance(policyType);
+            dynamic? rule = Activator.CreateInstance(ruleType);
+            if (policy is null || rule is null)
+                return false;
+
+            rule.Name = ruleName;
+            rule.Description = "EFT EndGuard temporary match-end outbound block";
+            rule.ApplicationName = fullExePath;
+            rule.Action = NET_FW_ACTION_BLOCK;
+            rule.Direction = NET_FW_RULE_DIR_OUT;
+            rule.Profiles = NET_FW_PROFILE2_ALL;
+            rule.Enabled = true;
+
+            policy.Rules.Add(rule);
+            return true;
         }
-        _activeRuleName = null;
+        catch (Exception ex)
+        {
+            Debug.WriteLine("[FirewallManager] COM AddRule failed: " + ex.Message);
+            return false;
+        }
+    }
+
+    private static bool TryRemoveRulesByNamesViaCom(IReadOnlyCollection<string> names)
+    {
+        try
+        {
+            var policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+            if (policyType is null) return false;
+
+            dynamic? policy = Activator.CreateInstance(policyType);
+            if (policy is null) return false;
+
+            dynamic rules = policy.Rules;
+            foreach (var name in names)
+            {
+                try { rules.Remove(name); } catch { }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryRemoveAllByPrefixViaCom(string prefix)
+    {
+        try
+        {
+            var policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+            if (policyType is null) return false;
+
+            dynamic? policy = Activator.CreateInstance(policyType);
+            if (policy is null) return false;
+
+            dynamic rules = policy.Rules;
+            var toDelete = new List<string>();
+
+            foreach (dynamic rule in (IEnumerable)rules)
+            {
+                try
+                {
+                    string? rName = rule.Name as string;
+                    if (!string.IsNullOrEmpty(rName) && rName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        toDelete.Add(rName);
+                }
+                catch { }
+            }
+
+            foreach (var name in toDelete)
+            {
+                try { rules.Remove(name); } catch { }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("[FirewallManager] COM RemoveAllByPrefix failed: " + ex.Message);
+            return false;
+        }
+    }
+
+    private static bool TryAddRuleViaNetsh(string ruleName, string fullExePath)
+    {
+        var args =
+            $"advfirewall firewall add rule name=\"{ruleName}\" " +
+            $"dir=out action=block program=\"{fullExePath}\" enable=yes profile=any";
+        var (ok, _) = RunNetsh(args);
+        return ok;
     }
 
     private static (bool ok, string output) RunNetsh(string arguments)
     {
-        var psi = new ProcessStartInfo
+        try
         {
-            FileName = "netsh.exe",
-            Arguments = arguments,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = System.Text.Encoding.UTF8,
-            StandardErrorEncoding = System.Text.Encoding.UTF8,
-            WindowStyle = ProcessWindowStyle.Hidden,
-        };
+            var psi = new ProcessStartInfo
+            {
+                FileName = "netsh.exe",
+                Arguments = arguments,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8,
+                WindowStyle = ProcessWindowStyle.Hidden,
+            };
 
-        using var p = Process.Start(psi);
-        if (p is null)
-            return (false, "netsh 启动失败");
+            using var p = Process.Start(psi);
+            if (p is null)
+                return (false, "netsh 启动失败");
 
-        var stdout = p.StandardOutput.ReadToEnd();
-        var stderr = p.StandardError.ReadToEnd();
-        var exited = p.WaitForExit(3000);
-        if (!exited)
-        {
-            try { p.Kill(); } catch { }
-            return (false, "netsh 超时");
+            var stdout = p.StandardOutput.ReadToEnd();
+            var stderr = p.StandardError.ReadToEnd();
+            if (!p.WaitForExit(3000))
+            {
+                try { p.Kill(); } catch { }
+                return (false, "netsh 超时");
+            }
+
+            return (p.ExitCode == 0, stdout + stderr);
         }
-
-        // netsh 成功时 ExitCode == 0；中文系统输出 "确定"/"Ok"
-        bool ok = p.ExitCode == 0;
-        return (ok, stdout + stderr);
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
     }
 }
-

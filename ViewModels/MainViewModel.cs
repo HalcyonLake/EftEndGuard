@@ -32,6 +32,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private bool _isBusy;
     private string _statusText = "就绪";
     private string _routeSummary = "链路未启动";
+    private string _logMonitorStatus = "未启动";
     private string _certificateStatus = "未知";
     private bool _isProxyRunning;
     private bool _isGameRunning;
@@ -69,6 +70,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _engine.EngineLog += OnEngineLog;
         _engine.LinkHealthChanged += OnLinkHealthChanged;
         _engine.BypassAlert += OnBypassAlert;
+        _engine.LogMonitorStatusChanged += OnLogMonitorStatusChanged;
 
         // 命令
         ToggleProxyCommand = new RelayCommand(async () => await ToggleProxyAsync(), () => !IsBusy);
@@ -95,12 +97,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         IsProxyRunning = _engine.IsRunning;
         LinkHealth = _engine.LinkHealth;
-        RouteSummary = _engine.RouteSummary;
+        RouteSummary = _engine.IsRunning
+            ? _engine.RouteSummary
+            : (IsLogMode ? "日志监控未启动" : "链路未启动");
+        LogMonitorStatus = _engine.LogMonitorStatus;
         RefreshGameState();
 
         var certOk = _engine.CheckCertificateTrusted() || _engine.IsCertificateTrusted;
         IsCertificateTrusted = certOk;
-        CertificateStatus = certOk ? "已信任（可解密 HTTPS）" : "未信任（点击“修复证书”安装）";
+        RefreshCertificateStatusText();
     }
 
     // ---------------- 绑定属性 ----------------
@@ -234,9 +239,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
         private set { _engineLog = value; OnPropertyChanged(); }
     }
 
-    public string ToggleProxyText => IsProxyRunning ? "停止代理" : "启动代理";
+    public string ToggleProxyText => IsLogMode
+        ? (IsProxyRunning ? "停止日志监控" : "启动日志监控")
+        : (IsProxyRunning ? "停止代理" : "启动代理");
 
-    public string ProxyStatusLight => IsProxyRunning ? "代理运行中" : "代理已停止";
+    public string ProxyStatusLight => IsLogMode
+        ? (IsProxyRunning ? "监控运行中" : "监控已停止")
+        : (IsProxyRunning ? "代理运行中" : "代理已停止");
     public string GameStatusLight => IsGameRunning ? "游戏运行中" : "游戏未运行";
 
     public string TimeoutActionText => Config.TimeoutAction switch
@@ -245,11 +254,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _ => "允许上传",
     };
 
+    public IReadOnlyList<EnumOption<GuardMode>> GuardModeOptions => EnumOptions.GuardModes;
     public IReadOnlyList<EnumOption<IngressMode>> IngressModeOptions => EnumOptions.IngressModes;
     public IReadOnlyList<EnumOption<InterceptDecision>> TimeoutActionOptions => EnumOptions.TimeoutActions;
     public IReadOnlyList<EnumOption<HotkeyTriggerMode>> TriggerModeOptions => EnumOptions.TriggerModes;
 
     public bool IsHoldMode => Config.HotkeyTriggerMode == HotkeyTriggerMode.Hold;
+    public bool IsLogMode => Config.GuardMode == GuardMode.CertificateLessLog;
+
+    public string LogMonitorStatus
+    {
+        get => _logMonitorStatus;
+        private set { _logMonitorStatus = value; OnPropertyChanged(); }
+    }
 
     // ---------------- 命令 ----------------
     public ICommand ToggleProxyCommand { get; }
@@ -284,8 +301,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     return;
                 }
 
-                // 智能时序自检：若游戏已提前启动且当前仅配置为单一系统代理模式，Unity 可能已缓存启动时的无代理状态
-                if (Config.IngressMode == IngressMode.SystemProxy && _processManager.IsTargetRunning())
+                // 智能时序自检：仅在 HTTPS 解密模式下提示；无证书日志模式下静默自适配，不弹提示打扰
+                if (!IsLogMode && Config.IngressMode == IngressMode.SystemProxy && _processManager.IsTargetRunning())
                 {
                     var choice = MessageBox.Show(
                         "检测到游戏（" + Config.NormalizedProcessName + "）已经在运行！\n\n" +
@@ -314,7 +331,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 LinkHealth = _engine.LinkHealth;
                 RouteSummary = _engine.RouteSummary;
                 IsCertificateTrusted = _engine.IsCertificateTrusted;
-                CertificateStatus = _engine.IsCertificateTrusted ? "已信任（可解密 HTTPS）" : "未信任";
+                LogMonitorStatus = _engine.LogMonitorStatus;
+                RefreshCertificateStatusText();
                 _logger.Info("代理已启动 -> " + RouteSummary);
             }
         }
@@ -536,6 +554,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     private void OnConfigPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(AppConfig.GuardMode))
+        {
+            OnPropertyChanged(nameof(IsLogMode));
+            OnPropertyChanged(nameof(ToggleProxyText));
+            OnPropertyChanged(nameof(ProxyStatusLight));
+            if (!IsProxyRunning)
+                RouteSummary = IsLogMode ? "日志监控未启动" : "链路未启动";
+            RefreshCertificateStatusText();
+        }
+
         if (e.PropertyName == nameof(AppConfig.HotkeyTriggerMode))
             OnPropertyChanged(nameof(IsHoldMode));
 
@@ -585,7 +613,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     private void OnTrafficObserved(object? sender, TrafficLogEntry entry)
     {
-        if (entry.Category is not ("心跳" or "Bot生成" or "结算" or "其他" or "防火墙" or "进程管理"))
+        if (entry.Category is not ("心跳" or "Bot生成" or "结算" or "其他" or "防火墙" or "进程管理" or "日志监控"))
             return;
 
         var line = entry.ToString();
@@ -611,6 +639,26 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             TrafficText = sb.ToString();
         }
+    }
+
+    private void OnLogMonitorStatusChanged(object? sender, string status)
+    {
+        _dispatcher.BeginInvoke(() => LogMonitorStatus = status);
+    }
+
+    private void RefreshCertificateStatusText()
+    {
+        if (IsLogMode)
+        {
+            CertificateStatus = IsCertificateTrusted
+                ? "当前为无证书日志模式（免装证书，现有根证书仍受信任）"
+                : "当前为无证书日志模式（无需安装根证书）";
+            return;
+        }
+
+        CertificateStatus = IsCertificateTrusted
+            ? "已信任（可解密 HTTPS）"
+            : "未信任（点击“修复证书”安装）";
     }
 
     private void OnStatusMessage(object? sender, string msg)

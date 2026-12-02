@@ -33,6 +33,13 @@ public sealed class LocalUpstreamBridge : IDisposable
     private string? _dohUrl;
     private bool _hostsRedirectActive;
 
+    private bool _holdEnabled;
+    private int _bufferMs;
+    private Func<string, bool>? _isTargetHostProvider;
+    private Func<ExternalProxy?>? _externalUpstreamProvider;
+    private readonly object _holdGate = new();
+    private volatile TaskCompletionSource<bool>? _holdTcs;
+
     public LocalUpstreamBridge(SecureDnsResolver dnsResolver, Func<bool> isAbandoningProvider)
     {
         _dnsResolver = dnsResolver;
@@ -43,12 +50,23 @@ public sealed class LocalUpstreamBridge : IDisposable
     public ExternalProxy? AsExternalProxy { get; private set; }
 
     /// <summary>启动本地回环 HTTP CONNECT 监听，分配随机空闲端口并生成对应的 ExternalProxy 描述。</summary>
-    public void Start(string? dohServerUrl, bool hostsRedirectActive)
+    public void Start(
+        string? dohServerUrl,
+        bool hostsRedirectActive,
+        bool holdEnabled = false,
+        int bufferMs = 0,
+        Func<string, bool>? isTargetHostProvider = null,
+        Func<ExternalProxy?>? externalUpstreamProvider = null)
     {
         Stop();
 
         _dohUrl = dohServerUrl;
         _hostsRedirectActive = hostsRedirectActive;
+        _holdEnabled = holdEnabled;
+        _bufferMs = Math.Clamp(bufferMs, 0, 500);
+        _isTargetHostProvider = isTargetHostProvider;
+        _externalUpstreamProvider = externalUpstreamProvider;
+        _holdTcs = null;
         _cts = new CancellationTokenSource();
 
         _listener = new TcpListener(IPAddress.Loopback, 0);
@@ -72,7 +90,29 @@ public sealed class LocalUpstreamBridge : IDisposable
         _listener = null;
         AsExternalProxy = null;
         ListenPort = 0;
+        ResumeTargetTunnels();
         AbortAllActiveConnections();
+    }
+
+    /// <summary>无证书日志模式命中 local/end 时调用：挂起所有目标 Host 隧道的上行转发，等待用户放行或拒绝。</summary>
+    public void PauseTargetTunnels()
+    {
+        lock (_holdGate)
+        {
+            _holdTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+    }
+
+    /// <summary>用户允许上传或结束挂起时调用：释放所有被挂起的目标 Host 隧道上行字节流。</summary>
+    public void ResumeTargetTunnels()
+    {
+        TaskCompletionSource<bool>? tcs;
+        lock (_holdGate)
+        {
+            tcs = _holdTcs;
+            _holdTcs = null;
+        }
+        tcs?.TrySetResult(true);
     }
 
     /// <summary>拒绝回档瞬间调用：对所有活跃出站连接置 Linger(0) 发送 TCP RST 立即掐断。</summary>
@@ -93,6 +133,7 @@ public sealed class LocalUpstreamBridge : IDisposable
                 catch { }
             }
         }
+        ResumeTargetTunnels();
         return count;
     }
 
@@ -138,37 +179,43 @@ public sealed class LocalUpstreamBridge : IDisposable
                 if (string.IsNullOrEmpty(host) || port <= 0)
                     return;
 
-                var ips = await _dnsResolver.ResolvePublicIpsAsync(
-                    host,
-                    _dohUrl,
-                    targetPort: port,
-                    allowSystemFakeIp: !_hostsRedirectActive,
-                    cancellationToken: ct).ConfigureAwait(false);
-
-                if (ips.Length == 0 || _isAbandoningProvider())
+                var ext = _externalUpstreamProvider?.Invoke();
+                if (ext is not null)
                 {
-                    await WriteAsciiAsync(inStream, "HTTP/1.1 502 Bad Gateway\r\n\r\n", ct).ConfigureAwait(false);
-                    return;
+                    outbound = await ConnectViaExternalProxyAsync(ext, host, port, ct).ConfigureAwait(false);
                 }
-
-                // 依次尝试候选优选 IP
-                Exception? lastErr = null;
-                foreach (var ip in ips)
+                else
                 {
-                    if (_isAbandoningProvider()) return;
-                    var candidate = new TcpClient(ip.AddressFamily) { NoDelay = true };
-                    try
+                    var ips = await _dnsResolver.ResolvePublicIpsAsync(
+                        host,
+                        _dohUrl,
+                        targetPort: port,
+                        allowSystemFakeIp: !_hostsRedirectActive,
+                        cancellationToken: ct).ConfigureAwait(false);
+
+                    if (ips.Length == 0 || _isAbandoningProvider())
                     {
-                        using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        connCts.CancelAfter(3500);
-                        await candidate.ConnectAsync(ip, port, connCts.Token).ConfigureAwait(false);
-                        outbound = candidate;
-                        break;
+                        await WriteAsciiAsync(inStream, "HTTP/1.1 502 Bad Gateway\r\n\r\n", ct).ConfigureAwait(false);
+                        return;
                     }
-                    catch (Exception ex)
+
+                    // 依次尝试候选优选 IP
+                    foreach (var ip in ips)
                     {
-                        lastErr = ex;
-                        try { candidate.Dispose(); } catch { }
+                        if (_isAbandoningProvider()) return;
+                        var candidate = new TcpClient(ip.AddressFamily) { NoDelay = true };
+                        try
+                        {
+                            using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            connCts.CancelAfter(3500);
+                            await candidate.ConnectAsync(ip, port, connCts.Token).ConfigureAwait(false);
+                            outbound = candidate;
+                            break;
+                        }
+                        catch
+                        {
+                            try { candidate.Dispose(); } catch { }
+                        }
                     }
                 }
 
@@ -176,7 +223,6 @@ public sealed class LocalUpstreamBridge : IDisposable
                 {
                     outbound?.Dispose();
                     await WriteAsciiAsync(inStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n", ct).ConfigureAwait(false);
-                    _ = lastErr;
                     return;
                 }
 
@@ -190,7 +236,10 @@ public sealed class LocalUpstreamBridge : IDisposable
                 await WriteAsciiAsync(inStream, "HTTP/1.1 200 Connection Established\r\n\r\n", ct).ConfigureAwait(false);
 
                 var outStream = outbound.GetStream();
-                var upTask = inStream.CopyToAsync(outStream, 16384, ct);
+                bool isGuardedTarget = _holdEnabled && (_isTargetHostProvider?.Invoke(host) ?? false);
+                var upTask = isGuardedTarget
+                    ? CopyInboundWithHoldAsync(inStream, outStream, ct)
+                    : inStream.CopyToAsync(outStream, 16384, ct);
                 var downTask = outStream.CopyToAsync(inStream, 16384, ct);
                 await Task.WhenAny(upTask, downTask).ConfigureAwait(false);
             }
@@ -207,6 +256,174 @@ public sealed class LocalUpstreamBridge : IDisposable
                 try { outbound.Close(); outbound.Dispose(); } catch { }
             }
         }
+    }
+
+    private async Task CopyInboundWithHoldAsync(NetworkStream inStream, NetworkStream outStream, CancellationToken ct)
+    {
+        var buffer = new byte[16384];
+        while (!ct.IsCancellationRequested)
+        {
+            int n = await inStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+            if (n <= 0)
+                break;
+
+            // 微缓冲：确保 20ms 日志轮询有充足窗口先一步捕获 local/end 并置位挂起闸门
+            if (_bufferMs > 0 && _holdTcs is null && !_isAbandoningProvider())
+            {
+                await Task.Delay(_bufferMs, ct).ConfigureAwait(false);
+            }
+
+            // 若日志已命中 local/end，阻塞在此等待用户放行或拒绝
+            while (_holdTcs is { } hold)
+            {
+                await hold.Task.WaitAsync(ct).ConfigureAwait(false);
+                if (_isAbandoningProvider())
+                    return;
+            }
+
+            if (_isAbandoningProvider())
+                return;
+
+            await outStream.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+            await outStream.FlushAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<TcpClient?> ConnectViaExternalProxyAsync(
+        ExternalProxy ext, string targetHost, int targetPort, CancellationToken ct)
+    {
+        var client = new TcpClient { NoDelay = true };
+        try
+        {
+            using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connCts.CancelAfter(4000);
+            await client.ConnectAsync(ext.HostName, ext.Port, connCts.Token).ConfigureAwait(false);
+
+            var stream = client.GetStream();
+            if (ext.ProxyType == ExternalProxyType.Socks5)
+            {
+                bool hasAuth = !string.IsNullOrEmpty(ext.UserName);
+                byte[] greeting = hasAuth ? new byte[] { 0x05, 0x02, 0x00, 0x02 } : new byte[] { 0x05, 0x01, 0x00 };
+                await stream.WriteAsync(greeting, connCts.Token).ConfigureAwait(false);
+
+                var methodResp = new byte[2];
+                await ReadExactAsync(stream, methodResp, connCts.Token).ConfigureAwait(false);
+                if (methodResp[0] != 0x05 || methodResp[1] == 0xFF)
+                    throw new IOException("SOCKS5 handshake rejected");
+
+                if (methodResp[1] == 0x02)
+                {
+                    var uBytes = Encoding.UTF8.GetBytes(ext.UserName ?? string.Empty);
+                    var pBytes = Encoding.UTF8.GetBytes(ext.Password ?? string.Empty);
+                    var authReq = new byte[3 + uBytes.Length + pBytes.Length];
+                    authReq[0] = 0x01;
+                    authReq[1] = (byte)uBytes.Length;
+                    uBytes.CopyTo(authReq, 2);
+                    authReq[2 + uBytes.Length] = (byte)pBytes.Length;
+                    pBytes.CopyTo(authReq, 3 + uBytes.Length);
+                    await stream.WriteAsync(authReq, connCts.Token).ConfigureAwait(false);
+
+                    var authResp = new byte[2];
+                    await ReadExactAsync(stream, authResp, connCts.Token).ConfigureAwait(false);
+                    if (authResp[1] != 0x00)
+                        throw new IOException("SOCKS5 auth failed");
+                }
+
+                var hostBytes = Encoding.ASCII.GetBytes(targetHost);
+                var req = new byte[7 + hostBytes.Length];
+                req[0] = 0x05;
+                req[1] = 0x01; // CONNECT
+                req[2] = 0x00;
+                req[3] = 0x03; // DOMAINNAME
+                req[4] = (byte)hostBytes.Length;
+                hostBytes.CopyTo(req, 5);
+                req[5 + hostBytes.Length] = (byte)(targetPort >> 8);
+                req[6 + hostBytes.Length] = (byte)(targetPort & 0xFF);
+                await stream.WriteAsync(req, connCts.Token).ConfigureAwait(false);
+
+                var head = new byte[4];
+                await ReadExactAsync(stream, head, connCts.Token).ConfigureAwait(false);
+                if (head[1] != 0x00)
+                    throw new IOException($"SOCKS5 connect failed: {head[1]}");
+
+                int skipLen = head[3] switch
+                {
+                    0x01 => 4 + 2,
+                    0x04 => 16 + 2,
+                    0x03 => (await ReadOneByteAsync(stream, connCts.Token).ConfigureAwait(false)) + 2,
+                    _ => 0
+                };
+                if (skipLen > 0)
+                    await ReadExactAsync(stream, new byte[skipLen], connCts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                var sb = new StringBuilder();
+                sb.Append($"CONNECT {targetHost}:{targetPort} HTTP/1.1\r\n");
+                sb.Append($"Host: {targetHost}:{targetPort}\r\n");
+                if (!string.IsNullOrEmpty(ext.UserName))
+                {
+                    var creds = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{ext.UserName}:{ext.Password ?? string.Empty}"));
+                    sb.Append($"Proxy-Authorization: Basic {creds}\r\n");
+                }
+                sb.Append("\r\n");
+                await WriteAsciiAsync(stream, sb.ToString(), connCts.Token).ConfigureAwait(false);
+
+                var respHeader = await ReadHttpHeaderLineAsync(stream, connCts.Token).ConfigureAwait(false);
+                if (!respHeader.Contains(" 200 ", StringComparison.Ordinal))
+                    throw new IOException($"Upstream CONNECT rejected: {respHeader}");
+            }
+
+            return client;
+        }
+        catch
+        {
+            try { client.Dispose(); } catch { }
+            return null;
+        }
+    }
+
+    private static async Task ReadExactAsync(NetworkStream stream, byte[] buffer, CancellationToken ct)
+    {
+        int offset = 0;
+        while (offset < buffer.Length)
+        {
+            int n = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), ct).ConfigureAwait(false);
+            if (n <= 0) throw new EndOfStreamException();
+            offset += n;
+        }
+    }
+
+    private static async Task<int> ReadOneByteAsync(NetworkStream stream, CancellationToken ct)
+    {
+        var b = new byte[1];
+        await ReadExactAsync(stream, b, ct).ConfigureAwait(false);
+        return b[0];
+    }
+
+    private static async Task<string> ReadHttpHeaderLineAsync(NetworkStream stream, CancellationToken ct)
+    {
+        var buf = new MemoryStream(256);
+        var one = new byte[1];
+        int match = 0;
+        while (buf.Length < 8192)
+        {
+            int n = await stream.ReadAsync(one.AsMemory(0, 1), ct).ConfigureAwait(false);
+            if (n == 0) break;
+            byte b = one[0];
+            buf.WriteByte(b);
+            if ((match is 0 or 2 && b == '\r') || (match is 1 or 3 && b == '\n'))
+            {
+                if (++match == 4) break;
+            }
+            else
+            {
+                match = b == '\r' ? 1 : 0;
+            }
+        }
+        var text = Encoding.ASCII.GetString(buf.GetBuffer(), 0, (int)buf.Length);
+        int eol = text.IndexOf("\r\n", StringComparison.Ordinal);
+        return eol > 0 ? text[..eol] : text;
     }
 
     private static async Task<(string host, int port)> ReadConnectHeaderAsync(NetworkStream stream, CancellationToken ct)

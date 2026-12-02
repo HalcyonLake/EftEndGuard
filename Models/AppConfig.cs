@@ -14,6 +14,9 @@ namespace EftEndGuard.Models;
 public sealed class AppConfig : INotifyPropertyChanged
 {
     private int _listenPort = 8008;
+    private GuardMode _guardMode = GuardMode.CertificateLessLog;
+    private int _logPollIntervalMs = 20;
+    private int _logModeBufferMs = 60;
     private IngressMode _ingressMode = IngressMode.SystemProxy;
     private bool _autoChainUpstreamProxy = true;
     private string _customUpstreamProxy = string.Empty;
@@ -47,6 +50,15 @@ public sealed class AppConfig : INotifyPropertyChanged
 
     /// <summary>本地代理监听端口（系统代理将指向 127.0.0.1:此端口）。</summary>
     public int ListenPort { get => _listenPort; set => Set(ref _listenPort, value); }
+
+    /// <summary>结算拦截工作模式：无证书日志模式（默认） / HTTPS 解密代理模式。</summary>
+    public GuardMode GuardMode { get => _guardMode; set => Set(ref _guardMode, value); }
+
+    /// <summary>无证书日志模式下轮询 backend 日志文件的间隔（毫秒，默认 20ms）。</summary>
+    public int LogPollIntervalMs { get => _logPollIntervalMs; set => Set(ref _logPollIntervalMs, value); }
+
+    /// <summary>无证书日志模式下对目标网关出站隧道的微缓冲时长（毫秒，默认 60ms，确保 20ms 日志监控零竞态）。</summary>
+    public int LogModeBufferMs { get => _logModeBufferMs; set => Set(ref _logModeBufferMs, value); }
 
     /// <summary>本地流量接入模式（系统代理 / 双擎混合 / 仅 Hosts 透明回环）。</summary>
     public IngressMode IngressMode { get => _ingressMode; set => Set(ref _ingressMode, value); }
@@ -135,6 +147,8 @@ public sealed class AppConfig : INotifyPropertyChanged
     public string? Validate()
     {
         if (ListenPort is < 1 or > 65535) return "监听端口必须在 1-65535 之间。";
+        if (LogPollIntervalMs is < 10 or > 100) return "日志轮询间隔必须在 10-100 ms 之间。";
+        if (LogModeBufferMs is < 0 or > 300) return "日志模式微缓冲必须在 0-300 ms 之间。";
         var hostTokens = ParseTargetHostTokens(TargetHost);
         if (hostTokens.Length == 0) return "目标 Host 不能为空。";
         foreach (var token in hostTokens)

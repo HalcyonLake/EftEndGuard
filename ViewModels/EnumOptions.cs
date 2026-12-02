@@ -15,6 +15,13 @@ public sealed class EnumOption<T> where T : struct, System.Enum
 /// <summary>统一提供“接入模式 / 超时默认动作 / 触发模式”中文下拉选项。</summary>
 public static class EnumOptions
 {
+    /// <summary>拦截工作模式（中文）。</summary>
+    public static IReadOnlyList<EnumOption<GuardMode>> GuardModes { get; } = new List<EnumOption<GuardMode>>
+    {
+        new(GuardMode.CertificateLessLog, "无证书日志模式（默认·免装证书）"),
+        new(GuardMode.HttpsDecryptProxy, "HTTPS 解密模式（需安装根证书）"),
+    };
+
     /// <summary>本地流量接入模式（中文）。</summary>
     public static IReadOnlyList<EnumOption<IngressMode>> IngressModes { get; } = new List<EnumOption<IngressMode>>
     {

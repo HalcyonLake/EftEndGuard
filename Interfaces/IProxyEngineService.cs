@@ -22,6 +22,9 @@ public interface IProxyEngineService : IDisposable
     /// <summary>当前生效的接入与出站路由摘要（用于界面展示）。</summary>
     string RouteSummary { get; }
 
+    /// <summary>无证书日志模式下的日志监控状态（定位进度/当前监控的 backend 日志文件）。</summary>
+    string LogMonitorStatus { get; }
+
     /// <summary>每捕获到一条关键接口流量时触发（心跳 / Bot / 结算）。</summary>
     event EventHandler<TrafficLogEntry>? TrafficObserved;
 
@@ -36,6 +39,9 @@ public interface IProxyEngineService : IDisposable
 
     /// <summary>检测到游戏流量绕过代理时触发告警消息。</summary>
     event EventHandler<string>? BypassAlert;
+
+    /// <summary>无证书日志监控状态变化时触发。</summary>
+    event EventHandler<string>? LogMonitorStatusChanged;
 
     /// <summary>启动代理（含根证书准备、接入挂载、上游代理串联与主动探针）。</summary>
     Task StartAsync(AppConfig config);

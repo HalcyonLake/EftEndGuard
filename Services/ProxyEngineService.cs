@@ -30,6 +30,7 @@ public sealed class ProxyEngineService : IProxyEngineService
     private readonly ActiveLinkProbeService _linkProbe;
     private readonly SecureDnsResolver _dnsResolver;
     private readonly LocalUpstreamBridge _localBridge;
+    private readonly BackendLogMonitorService _logMonitor;
     private readonly AppLogger _logger;
     private readonly FirewallManager _firewall;
 
@@ -71,6 +72,11 @@ public sealed class ProxyEngineService : IProxyEngineService
         _firewall = firewall;
 
         _localBridge = new LocalUpstreamBridge(_dnsResolver, () => _isAbandoning);
+        _logMonitor = new BackendLogMonitorService(_processManager, Log);
+        _logMonitor.MatchEndDetected += OnLogMatchEndDetected;
+        _logMonitor.RequestObserved += OnLogRequestObserved;
+        _logMonitor.FileAttached += OnLogFileAttached;
+        _logMonitor.MonitorStatusChanged += (_, s) => LogMonitorStatusChanged?.Invoke(this, s);
 
         _proxyGuard.UpstreamProxyChanged += OnDynamicUpstreamProxyChanged;
         _linkProbe.StateChanged += (_, state) => LinkHealthChanged?.Invoke(this, state);
@@ -86,12 +92,14 @@ public sealed class ProxyEngineService : IProxyEngineService
     public AppConfig Config => _config;
     public LinkHealthState LinkHealth => _linkProbe.CurrentState;
     public string RouteSummary { get; private set; } = "未启动";
+    public string LogMonitorStatus => _logMonitor.CurrentStatus;
 
     public event EventHandler<TrafficLogEntry>? TrafficObserved;
     public event EventHandler<string>? StatusMessage;
     public event EventHandler<string>? EngineLog;
     public event EventHandler<LinkHealthState>? LinkHealthChanged;
     public event EventHandler<string>? BypassAlert;
+    public event EventHandler<string>? LogMonitorStatusChanged;
 
     // ============================================================
     // 生命周期
@@ -109,6 +117,7 @@ public sealed class ProxyEngineService : IProxyEngineService
         if (err is not null)
             throw new InvalidOperationException("配置非法：" + err);
 
+        bool isLogMode = _config.GuardMode == GuardMode.CertificateLessLog;
         bool useSystemProxy = _config.IngressMode is IngressMode.SystemProxy or IngressMode.DualHybrid;
         bool wantHostsTransparent = _config.IngressMode is IngressMode.HostsTransparent or IngressMode.DualHybrid;
 
@@ -119,7 +128,10 @@ public sealed class ProxyEngineService : IProxyEngineService
         // 2. 计算当前生效的外部上游代理（优先手动配置，其次自动识别的系统上游代理）
         RefreshActiveExternalUpstream();
 
-        var server = new ProxyServer
+        var server = new ProxyServer(
+            userTrustRootCertificate: !isLogMode,
+            machineTrustRootCertificate: false,
+            trustRootCertificateAsAdmin: false)
         {
             ForwardToUpstreamGateway = false,
             EnableConnectionPool = true,
@@ -131,25 +143,28 @@ public sealed class ProxyEngineService : IProxyEngineService
 
         server.ExceptionFunc = ex => Log("引擎异常: " + ex.Message);
         _certificateManager = server.CertificateManager;
-        EnsureCertificatePfxPath(_certificateManager);
 
-        // 3. 根证书准备
-        try
+        // 3. 根证书准备（仅在 HTTPS 解密模式下安装/信任根证书）
+        if (!isLogMode)
         {
-            server.CertificateManager.EnsureRootCertificate(true, true, true);
-            IsCertificateTrusted = server.CertificateManager.IsRootCertificateMachineTrusted();
-        }
-        catch (Exception ex)
-        {
-            IsCertificateTrusted = false;
-            RaiseStatus("根证书安装失败（HTTPS 解密可能不可用）：" + ex.Message);
-            Log("EnsureRootCertificate 失败: " + ex);
+            EnsureCertificatePfxPath(_certificateManager);
+            try
+            {
+                server.CertificateManager.EnsureRootCertificate(true, true, true);
+                IsCertificateTrusted = server.CertificateManager.IsRootCertificateMachineTrusted();
+            }
+            catch (Exception ex)
+            {
+                IsCertificateTrusted = false;
+                RaiseStatus("根证书安装失败（HTTPS 解密可能不可用）：" + ex.Message);
+                Log("EnsureRootCertificate 失败: " + ex);
+            }
         }
 
-        // 4. 注册显式代理端点（IPv4 + IPv6 双栈监听）
+        // 4. 注册显式代理端点（IPv4 + IPv6 双栈监听；无证书模式必须置 decryptSsl: false，防止 Titanium.Start 自动弹窗装证书）
         if (useSystemProxy)
         {
-            _ipv4EndPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, _config.ListenPort, decryptSsl: true);
+            _ipv4EndPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, _config.ListenPort, decryptSsl: !isLogMode);
             _ipv4EndPoint.BeforeTunnelConnectRequest += OnBeforeTunnelConnectRequest;
             server.AddEndPoint(_ipv4EndPoint);
 
@@ -157,7 +172,7 @@ public sealed class ProxyEngineService : IProxyEngineService
             {
                 try
                 {
-                    _ipv6EndPoint = new ExplicitProxyEndPoint(IPAddress.IPv6Loopback, _config.ListenPort, decryptSsl: true);
+                    _ipv6EndPoint = new ExplicitProxyEndPoint(IPAddress.IPv6Loopback, _config.ListenPort, decryptSsl: !isLogMode);
                     _ipv6EndPoint.BeforeTunnelConnectRequest += OnBeforeTunnelConnectRequest;
                     server.AddEndPoint(_ipv6EndPoint);
                 }
@@ -178,7 +193,7 @@ public sealed class ProxyEngineService : IProxyEngineService
         {
             if (IsLocalEndpointAvailable(loopIp, 443))
             {
-                _transparentEndPoint = new TransparentProxyEndPoint(loopIp, 443, decryptSsl: true);
+                _transparentEndPoint = new TransparentProxyEndPoint(loopIp, 443, decryptSsl: !isLogMode);
                 _transparentEndPoint.BeforeSslAuthenticate += OnBeforeSslAuthenticate;
                 server.AddEndPoint(_transparentEndPoint);
                 _transparentActive = true;
@@ -201,11 +216,23 @@ public sealed class ProxyEngineService : IProxyEngineService
 
         try
         {
-            // 6. 启动内置安全回源微桥接（用于 DoH 防污染优选回源 + Hosts 防自环 + 瞬间 RST）
-            _localBridge.Start(_config.DohServerUrl, hostsRedirectActive: _transparentActive);
+            // 6. 启动内置安全回源微桥接（无证书日志模式下启用目标隧道微缓冲 + 挂起闸门，并支持串联外部上游代理）
+            _localBridge.Start(
+                _config.DohServerUrl,
+                hostsRedirectActive: _transparentActive,
+                holdEnabled: isLogMode,
+                bufferMs: isLogMode ? _config.LogModeBufferMs : 0,
+                isTargetHostProvider: h => _config.MatchesTargetHost(h),
+                externalUpstreamProvider: () => _activeExternalUpstream);
 
             // 7. 启动 Titanium 监听
             server.Start(changeSystemProxySettings: false);
+
+            // 7.5 若为无证书日志模式，启动 backend 日志 20ms 高频监控
+            if (isLogMode)
+                _logMonitor.Start(_config);
+            else
+                _logMonitor.Stop();
 
             // 8. 挂载 Hosts 映射（若启用透明回环：同步覆盖 BSG 鉴权同会话域名组，防止加速器下出口 IP 分裂报“授权错误”）
             if (_transparentActive)
@@ -239,12 +266,13 @@ public sealed class ProxyEngineService : IProxyEngineService
             UpdateRouteSummary();
             _linkProbe.Start(_config);
 
-            RaiseStatus($"代理已启动 · {RouteSummary}");
-            Log($"Started. Mode={_config.IngressMode}, Route='{RouteSummary}', DecryptHost='{_config.TargetHost}'");
+            RaiseStatus(isLogMode ? "日志监控已启动，正在追踪游戏 backend 日志" : $"代理已启动 · {RouteSummary}");
+            Log($"Started. GuardMode={_config.GuardMode}, IngressMode={_config.IngressMode}, Route='{RouteSummary}', DecryptHost='{_config.TargetHost}'");
         }
         catch (Exception ex)
         {
             IsRunning = false;
+            _logMonitor.Stop();
             _linkProbe.Stop();
             _localBridge.Stop();
             SafeCleanupGuards();
@@ -265,6 +293,7 @@ public sealed class ProxyEngineService : IProxyEngineService
         }
 
         try { _engineCts.Cancel(); } catch { }
+        _logMonitor.Stop();
         _linkProbe.Stop();
 
         try
@@ -277,13 +306,14 @@ public sealed class ProxyEngineService : IProxyEngineService
         }
         finally
         {
+            bool wasLogMode = _config.GuardMode == GuardMode.CertificateLessLog;
             IsRunning = false;
             _transparentActive = false;
             _localBridge.Stop();
             SafeDisposeServer();
             SafeCleanupGuards();
             UpdateRouteSummary();
-            RaiseStatus("代理已停止，系统代理与路由已还原");
+            RaiseStatus(wasLogMode ? "日志监控已停止" : "代理已停止，系统代理与路由已还原");
         }
 
         await Task.CompletedTask;
@@ -350,24 +380,31 @@ public sealed class ProxyEngineService : IProxyEngineService
 
     private Task<IExternalProxy?> ResolveSessionUpstreamProxyAsync(SessionEventArgsBase e)
     {
+        bool isHttpsFlow = e.IsHttps || e is TunnelConnectSessionEventArgs || e.IsTransparent;
+        var host = ExtractCandidateHost(e);
+
+        // 无证书日志模式下：所有目标域名隧道必须经由 _localBridge 转发（由其统一串联外部上游或 DoH 直连，并提供挂起闸门）
+        if (_config.GuardMode == GuardMode.CertificateLessLog &&
+            isHttpsFlow &&
+            _localBridge.AsExternalProxy is { } logBridge &&
+            _config.MatchesTargetHost(host))
+        {
+            return Task.FromResult<IExternalProxy?>(logBridge);
+        }
+
         // 优先走外部上游代理（Clash / v2rayN / 加速器本地 SOCKS5/HTTP 端口）
         var ext = _activeExternalUpstream;
         if (ext is not null)
             return Task.FromResult<IExternalProxy?>(ext);
 
         // 注意：进程内安全微桥接仅承载 HTTPS (CONNECT / TLS)，纯明文 HTTP 请求直接走系统出站避免协议不匹配
-        bool isHttpsFlow = e.IsHttps || e is TunnelConnectSessionEventArgs || e.IsTransparent;
         if (isHttpsFlow && _localBridge.AsExternalProxy is { } bridge)
         {
             if (_transparentActive || e.IsTransparent)
                 return Task.FromResult<IExternalProxy?>(bridge);
 
-            if (_config.EnableSecureDns)
-            {
-                var host = ExtractCandidateHost(e);
-                if (_config.MatchesTargetHost(host))
-                    return Task.FromResult<IExternalProxy?>(bridge);
-            }
+            if (_config.EnableSecureDns && _config.MatchesTargetHost(host))
+                return Task.FromResult<IExternalProxy?>(bridge);
         }
 
         return Task.FromResult<IExternalProxy?>(null);
@@ -377,7 +414,14 @@ public sealed class ProxyEngineService : IProxyEngineService
     {
         if (!IsRunning)
         {
-            RouteSummary = "未启动";
+            RouteSummary = _config.GuardMode == GuardMode.CertificateLessLog ? "日志监控未启动" : "未启动";
+            LinkHealthChanged?.Invoke(this, LinkHealth);
+            return;
+        }
+
+        if (_config.GuardMode == GuardMode.CertificateLessLog)
+        {
+            RouteSummary = "无证书日志监控中（命中 local/end 自动挂起）";
             LinkHealthChanged?.Invoke(this, LinkHealth);
             return;
         }
@@ -395,7 +439,7 @@ public sealed class ProxyEngineService : IProxyEngineService
             ? _activeUpstreamDesc
             : (_config.EnableSecureDns || _transparentActive ? "DoH安全回源" : "系统直连");
 
-        RouteSummary = $"{ingress} ➔ {outbound}";
+        RouteSummary = $"HTTPS解密 · {ingress} ➔ {outbound}";
         LinkHealthChanged?.Invoke(this, LinkHealth);
     }
 
@@ -422,8 +466,9 @@ public sealed class ProxyEngineService : IProxyEngineService
             return Task.CompletedTask;
         }
 
+        bool isLogMode = _config.GuardMode == GuardMode.CertificateLessLog;
         bool isTarget = _config.MatchesTargetHost(effectiveHost);
-        e.DecryptSsl = isTarget;
+        e.DecryptSsl = !isLogMode && isTarget;
 
         if (isTarget)
         {
@@ -434,7 +479,9 @@ public sealed class ProxyEngineService : IProxyEngineService
             if (_transparentActive)
                 _hostsGuard.TryAddObservedDomain(effectiveHost);
 
-            Log($"[隧道解密] {effectiveHost} (URI={uriHost}, SNI={sniHost})");
+            Log(isLogMode
+                ? $"[无证书隧道] {effectiveHost} (DecryptSsl=false, 微缓冲={_config.LogModeBufferMs}ms)"
+                : $"[隧道解密] {effectiveHost} (URI={uriHost}, SNI={sniHost})");
         }
         else
         {
@@ -447,16 +494,21 @@ public sealed class ProxyEngineService : IProxyEngineService
     private async Task OnBeforeSslAuthenticate(object sender, BeforeSslAuthenticateEventArgs e)
     {
         string sni = e.SniHostName ?? string.Empty;
+        bool isLogMode = _config.GuardMode == GuardMode.CertificateLessLog;
         bool isTarget = _config.MatchesTargetHost(sni);
-        e.DecryptSsl = isTarget;
+        e.DecryptSsl = !isLogMode && isTarget;
 
         if (isTarget)
         {
             e.ClientUserData = sni;
             _linkProbe.NotifyTargetTrafficObserved();
             _hostsGuard.TryAddObservedDomain(sni);
-            Log($"[透明TLS解密] {sni} (DecryptSsl=true)");
-            return;
+            if (!isLogMode)
+            {
+                Log($"[透明TLS解密] {sni} (DecryptSsl=true)");
+                return;
+            }
+            Log($"[透明TLS无证书透传] {sni} (DecryptSsl=false)");
         }
 
         // 非目标但同属 BSG 会话组的鉴权域名（如 launcher / gw-pvp / profile.tarkov）：
@@ -566,6 +618,118 @@ public sealed class ProxyEngineService : IProxyEngineService
         }
     }
 
+    // ============================================================
+    // 无证书日志模式：命中 backend 日志 local/end -> 挂起隧道并弹窗确认
+    // ============================================================
+    private void OnLogFileAttached(object? sender, string desc)
+    {
+        Publish(new TrafficLogEntry
+        {
+            Method = "LOG",
+            Host = "backend.log",
+            Path = desc,
+            Category = "日志监控",
+            Status = "已挂载实时增量读取",
+        });
+    }
+
+    private void OnLogRequestObserved(object? sender, BackendLogMatchEvent match)
+    {
+        // local/end 由 HandleLogInterceptAsync 专门发布状态，这里展示其余关键接口（心跳 / Bot 等）
+        if (_config.MatchesInterceptPath(match.Path))
+            return;
+
+        string category = match.Path.Contains("keepalive", StringComparison.OrdinalIgnoreCase)
+            ? CategoryKeepAlive
+            : match.Path.Contains("bot/generate", StringComparison.OrdinalIgnoreCase)
+                ? CategoryBot
+                : CategoryOther;
+
+        Publish(new TrafficLogEntry
+        {
+            Method = "LOG",
+            Host = string.IsNullOrWhiteSpace(match.Host) ? "gw-pve" : match.Host,
+            Path = match.Path,
+            Category = category,
+            Status = $"backend 日志捕获 (id={match.RequestId})",
+        });
+    }
+
+    private void OnLogMatchEndDetected(object? sender, BackendLogMatchEvent match)
+    {
+        if (!IsRunning || _config.GuardMode != GuardMode.CertificateLessLog)
+            return;
+
+        if (_isAbandoning)
+        {
+            _localBridge.AbortAllActiveConnections();
+            return;
+        }
+
+        // 第一时间锁死目标域名出站隧道（微缓冲窗口内直接拦截）
+        _localBridge.PauseTargetTunnels();
+        _ = Task.Run(() => HandleLogInterceptAsync(match));
+    }
+
+    private async Task HandleLogInterceptAsync(BackendLogMatchEvent match)
+    {
+        await _interceptGate.WaitAsync();
+        try
+        {
+            if (_isAbandoning)
+            {
+                _localBridge.AbortAllActiveConnections();
+                return;
+            }
+
+            var startedAt = Environment.TickCount64;
+            string host = string.IsNullOrWhiteSpace(match.Host) ? "gw-pve.escapefromtarkov.com" : match.Host;
+            string path = string.IsNullOrWhiteSpace(match.Path) ? _config.InterceptPath : match.Path;
+            string headersSummary = $"Source: BackendLog (id={match.RequestId})\nURL: {match.Url}";
+
+            Publish(new TrafficLogEntry
+            {
+                Method = "POST",
+                Host = host,
+                Path = path,
+                Category = CategoryMatchEnd,
+                Status = "日志命中结算，已挂起隧道等待确认…",
+                IsCritical = true,
+            });
+
+            var confirmRequest = new ConfirmRequest("POST", host, path, match.Query, headersSummary);
+            var decision = await _confirmService.RequestDecisionAsync(confirmRequest, _config, _engineCts.Token);
+
+            if (decision == InterceptDecision.AllowUpload)
+            {
+                _localBridge.ResumeTargetTunnels();
+                var elapsed = Environment.TickCount64 - startedAt;
+                Publish(new TrafficLogEntry
+                {
+                    Method = "POST",
+                    Host = host,
+                    Path = path,
+                    Category = CategoryMatchEnd,
+                    Status = $"已放行上传（无证书挂起 {elapsed} ms）",
+                    IsCritical = true,
+                    ElapsedMs = elapsed,
+                });
+                return;
+            }
+
+            await AbandonAndKillAsync(null, "POST", host, path, startedAt);
+        }
+        catch (Exception ex)
+        {
+            Log("HandleLogInterceptAsync 异常: " + ex);
+            _localBridge.ResumeTargetTunnels();
+        }
+        finally
+        {
+            _interceptGate.Release();
+        }
+    }
+
     private async Task HandleInterceptAsync(SessionEventArgs e, string method, string host, string path)
     {
         await _interceptGate.WaitAsync();
@@ -624,15 +788,18 @@ public sealed class ProxyEngineService : IProxyEngineService
     /// ① 置熔断锁 -> ② 立即销毁代理会话并 RST 清空出站桥接 -> ③ COM 防火墙按完整路径阻断 + 内核 DELETE_TCB 断连 -> ④ 快杀进程树 -> ⑤ 冷却复位。
     /// </summary>
     private async Task AbandonAndKillAsync(
-        SessionEventArgs e, string method, string host, string path, long startedAt)
+        SessionEventArgs? e, string method, string host, string path, long startedAt)
     {
         _isAbandoning = true;
         _logger.Warn("拒绝回档触发：置位熔断 _isAbandoning=true");
 
         // 第一时间在应用层掐死当前挂起会话与桥接出站 Socket（0.1ms 级，杜绝任何字节发出）
         int bridgeAborted = _localBridge.AbortAllActiveConnections();
-        try { e.TerminateSession(); }
-        catch (Exception ex) { Log("TerminateSession 异常: " + ex.Message); }
+        if (e is not null)
+        {
+            try { e.TerminateSession(); }
+            catch (Exception ex) { Log("TerminateSession 异常: " + ex.Message); }
+        }
 
         var elapsed = Environment.TickCount64 - startedAt;
         Publish(new TrafficLogEntry
@@ -1016,6 +1183,7 @@ public sealed class ProxyEngineService : IProxyEngineService
 
         _proxyGuard.UpstreamProxyChanged -= OnDynamicUpstreamProxyChanged;
         try { _engineCts.Cancel(); } catch { }
+        try { _logMonitor.Dispose(); } catch { }
         try { _localBridge.Dispose(); } catch { }
         SafeDisposeServer();
         SafeCleanupGuards();

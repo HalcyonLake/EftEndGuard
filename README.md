@@ -1,5 +1,11 @@
 # EFT EndGuard · 战局结算守卫
 
+> [!WARNING]
+> **项目已停止更新 / Project Discontinued (2026-12-02)**
+>
+> 本项目目前已**暂停/终止维护与更新**，不再提供新功能开发、兼容性适配或 Issue 修复。
+> 现有代码与功能按当前状态归档保留，未来如有兴趣或需求可能会随时重启修改。感谢关注与使用！
+
 [![C#](https://img.shields.io/badge/C%23-12-512BD4?style=flat-square&logo=csharp&logoColor=white)](https://learn.microsoft.com/dotnet/csharp/)
 [![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square&logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![WPF](https://img.shields.io/badge/UI-WPF-0078D4?style=flat-square&logo=windows&logoColor=white)](https://learn.microsoft.com/dotnet/desktop/wpf/)
